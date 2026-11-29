@@ -217,9 +217,25 @@ Add-Test 'Protect-LogLine is linear' {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $out = Protect-LogLine $line
     $sw.Stop()
-    Write-Output ('  (200000 chars filtered in {0} ms)' -f $sw.ElapsedMilliseconds)
-    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "took $($sw.ElapsedMilliseconds) ms"
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$($line.Length) chars took $($sw.ElapsedMilliseconds) ms"
     Assert-Equal 66666 $out.Length 'output length'
+}
+
+Add-Test 'Protect-LogLine is linear on unterminated colour runs' {
+    $e = [char]27
+    # many "ESC[" starts, each followed by a digit run with no final m
+    $line = ("$e[" + ('1;' * 50)) * 1960
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $out = Protect-LogLine $line
+    $sw.Stop()
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "$($line.Length) chars took $($sw.ElapsedMilliseconds) ms"
+    Assert-Equal ($line.Length - 1960) $out.Length 'only the ESC characters removed'
+}
+
+Add-Test 'Protect-LogLine does not recompose across removed controls' {
+    $e = [char]27
+    Assert-Filtered '[31m' "$e[3$([char]7)1m" 'C0 inside a would-be sequence'
+    Assert-Filtered '[31m' "$e[3$([char]0x9B)1m" 'C1 inside a would-be sequence'
 }
 
 # ---------------- RUNNER ----------------
