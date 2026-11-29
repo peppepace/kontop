@@ -650,6 +650,122 @@ Add-Test 'Get-GroupIds uses the full snapshot' {
     Assert-Equal 0 @(Get-GroupIds $s 'nope' 'all').Count 'none'
 }
 
+# ---------------- FRAME ----------------
+
+function Remove-Escape([string]$Text) {
+    return [regex]::Replace($Text, "$([char]27)\[[0-9;?]*[A-Za-z]", '')
+}
+
+function New-FrameState([object]$View) {
+    return @{
+        Engine = 'docker'; Cores = 4; View = $View; Selected = 0; Offset = 0
+        Sort = 'name'; SortRev = $false; Filter = ''; FilterEdit = $false
+        ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::Now
+    }
+}
+
+Add-Test 'Format-Meter shows the percentage, also under it-IT' {
+    Assert-True ((Remove-Escape (Format-Meter 'CPU ' 12.5 40)).Contains('12.5%')) 'en'
+    $old = [Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('it-IT')
+        Assert-True ((Remove-Escape (Format-Meter 'CPU ' 12.5 40)).Contains('12.5%')) 'it-IT'
+    }
+    finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
+}
+
+Add-Test 'Format-Meter copes with out-of-range input and tiny widths' {
+    Assert-True ((Remove-Escape (Format-Meter 'MEM ' -5 3)).Contains('0.0%')) 'negative'
+    Assert-True ((Remove-Escape (Format-Meter 'MEM ' 250 0)).Contains('250.0%')) 'over 100'
+}
+
+Add-Test 'New-Frame shows engine, counts, sort and flags' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
+    $S = New-FrameState $v
+    $text = (New-Frame $S 160 30 | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    foreach ($want in @('docker', 'Containers: 5/6', 'Sort: NAME', '[groups]', '[active only]',
+                        'blog-app', 'shop-web', 'shop-db', 'shop-cache', 'solo', '(1/2 active)', '(no project)')) {
+        Assert-True $text.Contains($want) "missing <$want>"
+    }
+}
+
+Add-Test 'New-Frame has one line per screen row' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
+    Assert-Equal 30 @(New-Frame (New-FrameState $v) 160 30).Count 'lines'
+    Assert-Equal 6 @(New-Frame (New-FrameState $v) 160 2).Count 'tiny height'
+}
+
+Add-Test 'New-Frame shows a recent message instead of the status line, not an old one' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
+    $now = [datetime]::Now
+    $S = New-FrameState $v
+    $S.Msg = 'Started shop-web'; $S.MsgTime = $now.AddSeconds(-2)
+    $text = (New-Frame $S 160 30 $now | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True $text.Contains('Started shop-web') 'message'
+    Assert-True (-not $text.Contains('Containers:')) 'status line hidden'
+    $S.MsgTime = $now.AddSeconds(-6)
+    $text = (New-Frame $S 160 30 $now | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True (-not $text.Contains('Started shop-web')) 'expired message'
+    Assert-True $text.Contains('Containers:') 'status line back'
+    Assert-Equal '' $S.Msg 'message cleared'
+}
+
+Add-Test 'New-Frame marks the sort column and shows the filter' {
+    $v = Get-ViewRows (New-ViewSnapshot) 'shop' $false $false 'cpu' $false
+    $S = New-FrameState $v
+    $S.Sort = 'cpu'; $S.Filter = 'shop'; $S.Group = $false
+    $text = (New-Frame $S 160 30 | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True $text.Contains('CPU%' + $script:Sym.Down) 'header arrow'
+    Assert-True $text.Contains('Sort: CPU') 'sort label'
+    Assert-True $text.Contains('Filter: shop') 'filter'
+    Assert-True (-not $text.Contains('[groups]')) 'no groups flag'
+    $S.SortRev = $true
+    $text = (New-Frame $S 160 30 | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True $text.Contains('CPU%' + $script:Sym.Up) 'reversed arrow'
+}
+
+Add-Test 'New-Frame scrolls the window to keep the selection visible' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
+    $S = New-FrameState $v
+    $S.Selected = 7
+    $text = (New-Frame $S 160 8 | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-Equal 5 $S.Offset 'offset'
+    Assert-True $text.Contains('solo') 'selected row visible'
+    Assert-True (-not $text.Contains('blog-app')) 'scrolled away'
+}
+
+Add-Test 'New-Frame works with no rows and a narrow screen' {
+    $v = Get-ViewRows @() '' $false $true 'name' $false
+    $S = New-FrameState $v
+    $S.Offset = 3
+    $lines = @(New-Frame $S 10 12)
+    Assert-Equal 12 $lines.Count 'lines'
+    Assert-Equal 0 $S.Offset 'offset reset'
+}
+
+Add-Test 'Format-Footer lists keys, and shows the filter field while editing' {
+    $text = Remove-Escape (Format-Footer 160 $false '')
+    Assert-True $text.Contains('Quit') 'Quit'
+    Assert-True $text.Contains('L LogView') 'LogView'
+    $edit = Remove-Escape (Format-Footer 160 $true 'abc')
+    Assert-True $edit.Contains('Filter:') 'Filter:'
+    Assert-True $edit.Contains('abc') 'typed text'
+    Assert-True $edit.Contains('Enter: apply') 'Enter: apply'
+    Assert-True ((Remove-Escape (Format-Footer 20 $false '')).Length -lt 20) 'narrow footer fits'
+}
+
+Add-Test 'Get-FrameDiff returns only the changed lines' {
+    Assert-Equal '' (Get-FrameDiff @('a', 'b') @('a', 'b')) 'identical'
+    $d = Get-FrameDiff @('aaa', 'bbb', 'ccc') @('aaa', 'XXX', 'ccc')
+    $e = [string][char]27
+    Assert-True $d.StartsWith($e + '[?2026h' + $e + '[?7l') 'begin'
+    Assert-True $d.EndsWith($e + '[?7h' + $e + '[?2026l') 'end'
+    Assert-True $d.Contains($e + '[2;1Hbbb') 'changed line'
+    Assert-True (-not $d.Contains('aaa')) 'unchanged line 1'
+    Assert-True (-not $d.Contains('ccc')) 'unchanged line 3'
+    Assert-True ((Get-FrameDiff @('a') $null).Contains('a')) 'no previous frame'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.

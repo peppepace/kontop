@@ -474,6 +474,273 @@ function Get-GroupIds([object[]]$Snapshot, [string]$Project,
     return $ids.ToArray()
 }
 
+# ---------------- RENDERING ----------------
+
+$script:Esc = [string][char]27
+$script:Reset = $script:Esc + '[0m'
+$script:Bold = $script:Esc + '[1m'
+$script:Dim = $script:Esc + '[2m'
+$script:FgBlack = $script:Esc + '[30m'
+$script:FgRed = $script:Esc + '[31m'
+$script:FgGreen = $script:Esc + '[32m'
+$script:FgYellow = $script:Esc + '[33m'
+$script:FgWhite = $script:Esc + '[97m'
+$script:BgGreen = $script:Esc + '[42m'
+$script:BgCyan = $script:Esc + '[46m'
+$script:ClrEol = $script:Esc + '[K'
+# Autowrap off (a too-long line is clipped) and synchronized output (mode 2026).
+$script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
+$script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
+
+# Columns in priority order; the first MinCols are always shown, the others only if they fit.
+$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'PORTS', 'UPTIME', 'MEM USAGE', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
+$script:ColW = @(18, 10, 9, 7, 7, 12, 7, 20, 5, 16, 18, 18)
+$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'r', 'l', 'r', 'l', 'l', 'l')
+$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'ports', 'uptime', 'memu', 'pids', 'image', 'net', 'blk')
+$script:MinCols = 5
+$script:MsgTtlSeconds = 5
+
+# Footer entries in priority order: key, label. Narrow terminals show only the first ones that fit.
+$script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 'Shell', 'S', 'Start/Stop',
+    'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
+    't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
+
+# htop-style bar: LABEL[||||||||          12.3%]
+function Format-Meter([string]$Label, [double]$Percent, [int]$Width) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $pf = $Percent.ToString('0.0', $inv)
+    if ($pf -notmatch '^[0-9]+\.[0-9]$') { $pf = '0.0' }
+    $p = [Math]::Min(100, [int][Math]::Floor([double]::Parse($pf, $inv)))
+    $pctLabel = $pf + '%'
+    $field = [Math]::Max(1, $Width - $pctLabel.Length - 1)
+    $filled = [Math]::Min($field, [int][Math]::Floor($field * $p / 100))
+    $color = $script:FgGreen
+    if ($p -ge 80) { $color = $script:FgRed }
+    elseif ($p -ge 50) { $color = $script:FgYellow }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($script:Bold).Append($Label).Append($script:Reset)
+    [void]$sb.Append($script:Dim).Append('[').Append($script:Reset)
+    [void]$sb.Append($color).Append('|' * $filled).Append($script:Reset)
+    [void]$sb.Append(' ' * ($field - $filled)).Append(' ')
+    [void]$sb.Append($script:Bold).Append($pctLabel).Append($script:Reset)
+    [void]$sb.Append($script:Dim).Append(']').Append($script:Reset)
+    return $sb.ToString()
+}
+
+# At most $Width columns wide. While the filter is typed it shows the input field.
+function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
+    $sb = New-Object System.Text.StringBuilder
+    if ($FilterEdit) {
+        $need = [Math]::Max(1, $Width - 38)
+        if ($Filter.Length -gt $need) { $Filter = $Filter.Substring(0, $need) }
+        [void]$sb.Append($script:Bold).Append(' Filter: ').Append($script:Reset).Append($Filter)
+        [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
+        [void]$sb.Append('  ').Append($script:Dim).Append('Enter: apply   ESC: cancel').Append($script:Reset)
+        return $sb.ToString()
+    }
+    $used = 0
+    for ($i = 0; $i -lt $script:FootItems.Count; $i += 2) {
+        $k = $script:FootItems[$i]
+        $l = $script:FootItems[$i + 1]
+        $need = $k.Length + $l.Length + 3
+        if ($used + $need -gt $Width - 1) { break }
+        [void]$sb.Append($script:Bold).Append($script:FgWhite).Append($k).Append($script:Reset)
+        [void]$sb.Append($script:BgCyan).Append($script:FgBlack).Append(' ').Append($l).Append(' ').Append($script:Reset).Append(' ')
+        $used += $need
+    }
+    return $sb.ToString()
+}
+
+function Get-LoadColor([string]$Text) {
+    $m = [regex]::Match($Text, '^[0-9]*')
+    $hv = 0
+    if ($m.Length -gt 0 -and $m.Length -lt 9) { $hv = [int]$m.Value }
+    if ($hv -ge 80) { return $script:FgRed }
+    if ($hv -ge 50) { return $script:FgYellow }
+    return $script:FgGreen
+}
+
+function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
+    switch ($Key) {
+        { $_ -eq 'cpu' -or $_ -eq 'mem' } { return (Get-LoadColor $Value) }
+        'state' {
+            switch ($Item.State) {
+                'running' { return $script:FgGreen }
+                { $_ -in @('restarting', 'created', 'stopping') } { return $script:FgYellow }
+                'paused' { return $script:Dim }
+                { $_ -in @('exited', 'dead') } { return $script:FgRed }
+            }
+            return ''
+        }
+        'health' {
+            switch ($Item.Health) {
+                'healthy' { return $script:FgGreen }
+                'unhealthy' { return $script:FgRed }
+                'starting' { return $script:FgYellow }
+            }
+            return $script:Dim
+        }
+        'ports' {
+            # Ports of a stopped container are configured, not open.
+            if ($Item.Ports -eq '-' -or $Item.State -ne 'running') { return $script:Dim }
+            return $script:FgYellow
+        }
+        { $_ -in @('memu', 'pids', 'net', 'blk', 'image', 'uptime') } { return $script:Dim }
+    }
+    return ''
+}
+
+function Get-ItemValue([object]$Item, [string]$Key) {
+    switch ($Key) {
+        'name' { return [string]$Item.Name }
+        'state' { return [string]$Item.State }
+        'health' { return [string]$Item.Health }
+        'cpu' { return [string]$Item.Cpu }
+        'mem' { return [string]$Item.Mem }
+        'ports' { return [string]$Item.Ports }
+        'uptime' { return [string]$Item.Uptime }
+        'memu' { return [string]$Item.MemUsage }
+        'pids' { return [string]$Item.Pids }
+        'image' { return [string]$Item.Image }
+        'net' { return [string]$Item.Net }
+        'blk' { return [string]$Item.Block }
+    }
+    return ''
+}
+
+# One string per screen row. Full-width lines carry no clear-to-EOL: past the last column it
+# would erase the last character. Updates $S.Offset to keep the selection in the window.
+function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [datetime]::Now) {
+    $cols = [Math]::Max(40, $Width)
+    $visible = [Math]::Max(1, $Height - 5)
+    $view = $S.View
+    $rows = @($view.Rows)
+    $count = $rows.Count
+
+    $selected = [int]$S.Selected
+    $offset = [int]$S.Offset
+    if ($count -gt 0) {
+        $selected = [Math]::Max(0, [Math]::Min($selected, $count - 1))
+        if ($selected -lt $offset) { $offset = $selected }
+        if ($selected -gt $offset + $visible - 1) { $offset = $selected - $visible + 1 }
+        $offset = [Math]::Max(0, $offset)
+    }
+    else { $offset = 0 }
+    $S.Offset = $offset
+
+    $lines = New-Object System.Collections.Generic.List[string]
+
+    $meterW = [Math]::Max(1, $cols - 6)
+    $cores = [Math]::Max(1, [double]$S.Cores)
+    $lines.Add((Format-Meter 'CPU ' ([double]$view.TotalCpu / $cores) $meterW))
+    $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+
+    # Ascending for name, descending for the metrics; reversing swaps them.
+    $ascending = ($S.Sort -eq 'name') -ne [bool]$S.SortRev
+    $arrow = $script:Sym.Down
+    if ($ascending) { $arrow = $script:Sym.Up }
+
+    $showMsg = $S.Msg -and (($Now - [datetime]$S.MsgTime).TotalSeconds -lt $script:MsgTtlSeconds)
+    if ($showMsg) {
+        $text = ' ' + [string]$S.Msg
+        if ($text.Length -gt $cols - 1) { $text = $text.Substring(0, $cols - 1) }
+        $lines.Add($script:FgYellow + $script:Bold + $text + $script:Reset + $script:ClrEol)
+    }
+    else {
+        $S.Msg = ''
+        $sortLabel = 'NAME'
+        if ($S.Sort -eq 'cpu') { $sortLabel = 'CPU' }
+        elseif ($S.Sort -eq 'mem') { $sortLabel = 'MEM' }
+        $shown = [string]$view.NShown
+        if ($view.NShown -ne $view.NTotal) { $shown = "$($view.NShown)/$($view.NTotal)" }
+        $status = " $($S.Engine)   Containers: $shown   Sort: $sortLabel $arrow   Cores: $($S.Cores)"
+        if ($S.Filter) { $status += "   Filter: $($S.Filter)" }
+        if (-not $S.ShowAll) { $status += '   [active only]' }
+        if ($S.Group) { $status += '   [groups]' }
+        if ($status.Length -gt $cols - 1) { $status = $status.Substring(0, $cols - 1) }
+        $lines.Add($script:Dim + $status + $script:Reset + $script:ClrEol)
+    }
+
+    $widths = @($script:ColW)
+    $widths[0] = $view.NameWidth
+    $widths[5] = $view.PortsWidth
+    $widths[9] = $view.ImageWidth
+    $show = 0
+    $used = 1
+    for ($c = 0; $c -lt $widths.Count; $c++) {
+        $need = $widths[$c] + 1
+        if ($c -lt $script:MinCols -or $used + $need -le $cols) { $show = $c + 1; $used += $need }
+        else { break }
+    }
+
+    $hdr = New-Object System.Text.StringBuilder
+    [void]$hdr.Append(' ')
+    $vis = 1
+    for ($c = 0; $c -lt $show; $c++) {
+        if ($script:ColKey[$c] -eq $S.Sort) {
+            $cell = Format-Fit ($script:ColHdr[$c] + $arrow) $widths[$c] $script:ColAln[$c]
+            [void]$hdr.Append($script:BgCyan).Append($cell).Append($script:BgGreen)
+        }
+        else { [void]$hdr.Append((Format-Fit $script:ColHdr[$c] $widths[$c] $script:ColAln[$c])) }
+        $vis += $widths[$c]
+        if ($c -lt $show - 1) { [void]$hdr.Append(' '); $vis++ }
+    }
+    if ($cols -gt $vis) { [void]$hdr.Append(' ' * ($cols - $vis)) }
+    $lines.Add($script:BgGreen + $script:FgBlack + $script:Bold + $hdr.ToString() + $script:Reset)
+
+    for ($i = 0; $i -lt $visible; $i++) {
+        $idx = $offset + $i
+        if ($idx -ge $count) { $lines.Add($script:ClrEol); continue }
+        $row = $rows[$idx]
+        $isSel = ($idx -eq $selected)
+
+        if ($row.Kind -eq 'group') {
+            $gname = [string]$row.Project
+            if ($gname -eq '-') { $gname = '(no project)' }
+            $cell = Format-Fit " $($script:Sym.Group) $gname  ($($row.Active)/$($row.Total) active)" $cols 'l'
+            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $script:Bold + $cell + $script:Reset) }
+            else { $lines.Add($script:Bold + $cell + $script:Reset) }
+            continue
+        }
+
+        $item = $row.Item
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append(' ')
+        for ($c = 0; $c -lt $show; $c++) {
+            $key = $script:ColKey[$c]
+            $val = Get-ItemValue $item $key
+            if ($key -eq 'name' -and $S.Group) { $val = '  ' + $val }
+            $cell = Format-Fit $val $widths[$c] $script:ColAln[$c]
+            if ($isSel) { [void]$sb.Append($cell) }
+            else {
+                $col = Get-CellColor $key $val $item
+                if ($col) { [void]$sb.Append($col).Append($cell).Append($script:Reset) }
+                else { [void]$sb.Append($cell) }
+            }
+            if ($c -lt $show - 1) { [void]$sb.Append(' ') }
+        }
+        if ($isSel) {
+            $lines.Add($script:BgCyan + $script:FgBlack + (Format-Fit $sb.ToString() $cols 'l') + $script:Reset)
+        }
+        else { $lines.Add($sb.ToString() + $script:ClrEol) }
+    }
+
+    $lines.Add((Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)) + $script:ClrEol)
+    return $lines.ToArray()
+}
+
+# Only the lines that differ from the previous frame, each placed with an absolute sequence.
+function Get-FrameDiff([string[]]$Lines, [string[]]$Previous) {
+    $sb = New-Object System.Text.StringBuilder
+    $prev = @($Previous)
+    for ($y = 0; $y -lt $Lines.Count; $y++) {
+        if ($y -lt $prev.Count -and $Lines[$y] -ceq $prev[$y]) { continue }
+        [void]$sb.Append($script:Esc).Append('[').Append($y + 1).Append(';1H').Append($Lines[$y])
+    }
+    if ($sb.Length -eq 0) { return '' }
+    return $script:FrameBegin + $sb.ToString() + $script:FrameEnd
+}
+
 function Start-Kontop {
     return 0
 }
