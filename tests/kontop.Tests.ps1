@@ -590,7 +590,8 @@ Add-Test 'Get-ViewRows widths are clamped, group adds 2 to the name' {
     Assert-Equal 36 $v.PortsWidth 'ports max'
     Assert-Equal 28 $v.ImageWidth 'image max'
     $v = Get-ViewRows @() '' $false $true 'name' $false
-    Assert-Equal 0 @($v.Rows).Count 'empty'
+    Assert-True ($v.Rows -is [object[]]) 'Rows is an array'
+    Assert-Equal 0 $v.Rows.Count 'empty'
     Assert-Equal 5 $v.PortsWidth 'ports min'
     Assert-Equal 5 $v.ImageWidth 'image min'
 }
@@ -621,7 +622,24 @@ Add-Test 'Select-ViewRow follows the key or clamps' {
     Assert-Equal 0 $r.Selected 'negative'
     $r = Select-ViewRow @() 'x' 4
     Assert-Equal 0 $r.Selected 'empty'
-    Assert-Equal '' $r.CurKey 'empty key'
+    Assert-Equal 'x' $r.CurKey 'empty keeps the key'
+    $r = Select-ViewRow $null 'x' 4
+    Assert-Equal 0 $r.Selected 'null keys'
+    Assert-Equal 'x' $r.CurKey 'null keeps the key'
+    $r = Select-ViewRow @('only') 'gone' 3
+    Assert-Equal 0 $r.Selected 'single'
+    Assert-Equal 'only' $r.CurKey 'single key'
+    $r = Select-ViewRow 'only' 'only' 0
+    Assert-Equal 'only' $r.CurKey 'single string'
+}
+
+Add-Test 'Select-ViewRow reselects the container after an empty view' {
+    $r = Select-ViewRow @('a', 'b', 'c') 'b' 0
+    Assert-Equal 1 $r.Selected 'first'
+    $r = Select-ViewRow @() $r.CurKey $r.Selected
+    $r = Select-ViewRow @('a', 'b', 'c') $r.CurKey $r.Selected
+    Assert-Equal 1 $r.Selected 'after empty'
+    Assert-Equal 'b' $r.CurKey 'key after empty'
 }
 
 Add-Test 'Get-GroupIds uses the full snapshot' {

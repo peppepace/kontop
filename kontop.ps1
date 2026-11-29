@@ -447,8 +447,9 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
 
 # The selection follows the key, not the position.
 function Select-ViewRow([string[]]$Keys, [string]$CurKey, [int]$Selected) {
+    # With no rows the key is kept, so the container is selected again when the rows come back.
+    if ($null -eq $Keys -or $Keys.Count -eq 0) { return [pscustomobject]@{ Selected = 0; CurKey = $CurKey } }
     $list = @($Keys)
-    if ($list.Count -eq 0) { return [pscustomobject]@{ Selected = 0; CurKey = '' } }
     if ($CurKey) {
         for ($i = 0; $i -lt $list.Count; $i++) {
             if ($list[$i] -ceq $CurKey) { return [pscustomobject]@{ Selected = $i; CurKey = $CurKey } }
@@ -459,6 +460,7 @@ function Select-ViewRow([string[]]$Keys, [string]$CurKey, [int]$Selected) {
 }
 
 # Ids of a project's containers from the full snapshot: filter and 'active only' do not apply.
+# Returns a plain array ($null when empty): callers wrap it in @().
 function Get-GroupIds([object[]]$Snapshot, [string]$Project,
                       [ValidateSet('active', 'inactive', 'all')][string]$Which) {
     $ids = New-Object System.Collections.Generic.List[string]
