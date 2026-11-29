@@ -19,6 +19,10 @@ function Assert-True([bool]$Condition, [string]$What) {
     if (-not $Condition) { throw "$What : condition is false" }
 }
 
+function Assert-False([bool]$Condition, [string]$What) {
+    if ($Condition) { throw "$What : condition is true" }
+}
+
 $script:KontopPath = Join-Path $PSScriptRoot '..\kontop.ps1'
 $script:TestsPath = $PSCommandPath
 
@@ -967,6 +971,163 @@ Add-Test 'Request-Refresh after Stop-Refresher does not throw' {
     Stop-Refresher $r
     Request-Refresh $r
     Request-Refresh $null
+}
+
+function New-KeyState([int]$Rows) {
+    $list = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $Rows; $i++) { $list.Add([pscustomobject]@{ Kind = 'container'; Key = "k$i" }) }
+    return @{
+        View = [pscustomobject]@{ Rows = $list.ToArray() }; Selected = 0; Offset = 0; CurKey = ''
+        Sort = 'name'; SortRev = $false; Filter = ''; FilterEdit = $false
+        ShowAll = $false; Group = $true; NeedView = $false
+    }
+}
+
+function New-Key([ConsoleKey]$Key, [char]$Char = [char]0, [switch]$Shift, [switch]$Ctrl) {
+    return [ConsoleKeyInfo]::new($Char, $Key, $Shift.IsPresent, $false, $Ctrl.IsPresent)
+}
+
+function New-CharKey([char]$Char) {
+    $k = [ConsoleKey]::Oem2
+    if ([char]::IsLetter($Char)) { $k = [ConsoleKey]([string]$Char).ToUpperInvariant() }
+    return New-Key $k $Char -Shift:([char]::IsUpper($Char))
+}
+
+Add-Test 'Invoke-KeyCommand moves the selection within the view' {
+    $S = New-KeyState 25
+    Assert-Equal '' (Invoke-KeyCommand $S (New-CharKey 'j')) 'j result'
+    Assert-Equal 1 $S.Selected 'j'
+    Assert-Equal 'k1' $S.CurKey 'j key'
+    $S.Selected = 0
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::PageDown)))
+    Assert-Equal 10 $S.Selected 'PageDown'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::End)))
+    Assert-Equal 24 $S.Selected 'End'
+    Assert-Equal 'k24' $S.CurKey 'End key'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::PageDown)))
+    Assert-Equal 24 $S.Selected 'PageDown at the end'
+    [void](Invoke-KeyCommand $S (New-CharKey 'g'))
+    Assert-Equal 0 $S.Selected 'g'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::UpArrow)))
+    Assert-Equal 0 $S.Selected 'UpArrow at the top'
+    [void](Invoke-KeyCommand $S (New-CharKey 'G'))
+    Assert-Equal 24 $S.Selected 'G'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Home)))
+    Assert-Equal 0 $S.Selected 'Home'
+    Assert-False $S.NeedView 'navigation does not rebuild the view'
+}
+
+Add-Test 'Invoke-KeyCommand on an empty view keeps the selected key' {
+    $S = New-KeyState 0
+    $S.CurKey = 'gone'
+    [void](Invoke-KeyCommand $S (New-CharKey 'j'))
+    Assert-Equal 0 $S.Selected 'selected'
+    Assert-Equal 'gone' $S.CurKey 'key'
+}
+
+Add-Test 'Invoke-KeyCommand sorts, and the same key reverses' {
+    $S = New-KeyState 3
+    [void](Invoke-KeyCommand $S (New-CharKey 'c'))
+    Assert-Equal 'cpu' $S.Sort 'sort'
+    Assert-False $S.SortRev 'new key'
+    Assert-True $S.NeedView 'NeedView'
+    [void](Invoke-KeyCommand $S (New-CharKey 'c'))
+    Assert-True $S.SortRev 'same key reverses'
+    [void](Invoke-KeyCommand $S (New-CharKey 'm'))
+    Assert-Equal 'mem' $S.Sort 'mem'
+    Assert-False $S.SortRev 'mem resets the direction'
+    [void](Invoke-KeyCommand $S (New-CharKey 'n'))
+    Assert-Equal 'name' $S.Sort 'name'
+}
+
+Add-Test 'Invoke-KeyCommand toggles stopped containers and groups' {
+    $S = New-KeyState 3
+    [void](Invoke-KeyCommand $S (New-CharKey 'a'))
+    Assert-True $S.ShowAll 'a'
+    Assert-True $S.NeedView 'a NeedView'
+    $S.NeedView = $false
+    [void](Invoke-KeyCommand $S (New-CharKey 't'))
+    Assert-False $S.Group 't'
+    Assert-True $S.NeedView 't NeedView'
+}
+
+Add-Test 'Invoke-KeyCommand edits the filter without running commands' {
+    $S = New-KeyState 25
+    $results = @()
+    $results += Invoke-KeyCommand $S (New-CharKey '/')
+    Assert-True $S.FilterEdit 'editing'
+    foreach ($c in @('s', 'h', 'o')) { $results += Invoke-KeyCommand $S (New-CharKey $c) }
+    $results += Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Backspace) ([char]8))
+    $results += Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Enter) ([char]13))
+    Assert-Equal 'sh' $S.Filter 'filter'
+    Assert-False $S.FilterEdit 'Enter ends editing'
+    Assert-True $S.NeedView 'NeedView'
+    Assert-Equal '' ($results -join '') 'commands returned'
+}
+
+Add-Test 'Invoke-KeyCommand filter: 40 characters at most, arrows still move, ESC clears and ends' {
+    $S = New-KeyState 25
+    [void](Invoke-KeyCommand $S (New-CharKey '/'))
+    for ($i = 0; $i -lt 45; $i++) { [void](Invoke-KeyCommand $S (New-CharKey 'j')) }
+    Assert-Equal ('j' * 40) $S.Filter 'capped'
+    Assert-Equal 0 $S.Selected 'j is text while editing'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::DownArrow)))
+    Assert-Equal 1 $S.Selected 'arrow moves while editing'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Tab) ([char]9)))
+    Assert-Equal ('j' * 40) $S.Filter 'control character ignored'
+    [void](Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Escape) ([char]27)))
+    Assert-Equal '' $S.Filter 'cleared'
+    Assert-False $S.FilterEdit 'ended'
+}
+
+Add-Test 'Invoke-KeyCommand ESC outside editing clears the filter' {
+    $S = New-KeyState 3
+    $S.Filter = 'web'
+    Assert-Equal '' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::Escape) ([char]27))) 'result'
+    Assert-Equal '' $S.Filter 'filter'
+    Assert-True $S.NeedView 'NeedView'
+}
+
+Add-Test 'Invoke-KeyCommand returns the commands' {
+    $S = New-KeyState 3
+    # pairs, not a hashtable: its keys are case-insensitive ('l' and 'L')
+    $want = @('q', 'quit', '?', 'help', 'h', 'help', 'l', 'logs', 'L', 'logview', 's', 'shell',
+        'i', 'inspect', 'S', 'startstop', 'p', 'pause', 'x', 'kill', 'd', 'remove', 'r', 'restart')
+    for ($i = 0; $i -lt $want.Count; $i += 2) {
+        Assert-Equal $want[$i + 1] (Invoke-KeyCommand $S (New-CharKey ([char]$want[$i]))) "key $($want[$i])"
+    }
+    Assert-Equal 'interrupt' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) ([char]3) -Ctrl)) 'Ctrl+C'
+    $S.FilterEdit = $true
+    Assert-Equal 'interrupt' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) ([char]3) -Ctrl)) 'Ctrl+C while editing'
+    Assert-Equal '' (Invoke-KeyCommand $S (New-CharKey 'q')) 'q is text while editing'
+}
+
+Add-Test 'Exit-Tui does nothing when already done' {
+    $old = [Console]::Out
+    $sw = New-Object IO.StringWriter
+    try {
+        # only a writer swap: nothing here needs a real console
+        [Console]::SetOut($sw)
+        Exit-Tui @{ Done = $true }
+        Exit-Tui $null
+    }
+    finally { [Console]::SetOut($old) }
+    Assert-Equal '' $sw.ToString() 'written'
+}
+
+Add-Test 'Get-HelpLines lists the keys with the viewer instead of less' {
+    $text = (Get-HelpLines 'kontop' | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True $text.Contains(" kontop $([char]0x2014) keys") 'title'
+    Assert-True $text.Contains('logs in a viewer, to scroll and search (q to go back)') 'L line'
+    Assert-True $text.Contains("$([char]0x2191) $([char]0x2193)  k j") 'arrows'
+    Assert-False $text.Contains('less') 'no less'
+    Assert-True $text.Contains('Press any key to go back...') 'last line'
+}
+
+Add-Test 'Get-SelfName strips path and extension and keeps safe characters' {
+    Assert-Equal 'PTOP' (Get-SelfName 'C:\tools\PTOP.ps1') 'path'
+    Assert-Equal 'kontop' (Get-SelfName '') 'empty'
+    Assert-Equal 'my-top' (Get-SelfName './my !-top.ps1') 'unsafe characters'
 }
 
 # ---------------- RUNNER ----------------

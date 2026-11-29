@@ -15,6 +15,8 @@ $script:Sym = @{
     Arrow    = [string][char]0x2192
     Dash     = [string][char]0x2014
     Ellipsis = [string][char]0x2026
+    KeyUp    = [string][char]0x2191
+    KeyDown  = [string][char]0x2193
 }
 
 # ---------------- UTILITIES ----------------
@@ -860,6 +862,14 @@ function Resolve-SortSetting([string]$Value) {
     throw "Error: invalid KONTOP_SORT='$Value' (allowed values: name, cpu, mem)."
 }
 
+# Name the script was launched with, without path or extension, reduced to safe characters.
+function Get-SelfName([string]$ScriptName) {
+    $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
+    $self = $self -replace '[^A-Za-z0-9_-]', ''
+    if ($self -eq '') { $self = 'kontop' }
+    return $self
+}
+
 # $Installed is the list of engines found in PATH (the caller builds it with Get-Command).
 function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Installed) {
     $found = @($Installed | Where-Object { $_ })
@@ -869,11 +879,8 @@ function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Insta
         }
         throw "Error: '$Requested' not found in PATH."
     }
-    # Name the script was launched with, without path or extension: a name
-    # starting with 'p' (e.g. a copy called ptop) prefers podman.
-    $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
-    $self = $self -replace '[^A-Za-z0-9_-]', ''
-    if ($self -eq '') { $self = 'kontop' }
+    # A launch name starting with 'p' (e.g. a copy called ptop) prefers podman.
+    $self = Get-SelfName $ScriptName
     if ($self.StartsWith('p', [StringComparison]::OrdinalIgnoreCase)) { $preference = @('podman', 'docker') }
     else { $preference = @('docker', 'podman') }
     foreach ($p in $preference) {
@@ -912,8 +919,312 @@ function Test-EngineReady([string]$Engine, [scriptblock]$Invoker) {
     return "Error: '$Engine ps' is not responding: $last"
 }
 
+# ---------------- TERMINAL ----------------
+
+# Saves what it changes, so Exit-Tui can put the console back as it was.
+function Enter-Tui {
+    $saved = @{ Done = $false; OutputEncoding = $null; InputEncoding = $null; TreatControlCAsInput = $null; CursorVisible = $null }
+    try { $saved.OutputEncoding = [Console]::OutputEncoding } catch { }
+    try { $saved.InputEncoding = [Console]::InputEncoding } catch { }
+    try { $saved.TreatControlCAsInput = [Console]::TreatControlCAsInput } catch { }
+    try { $saved.CursorVisible = [Console]::CursorVisible } catch { }
+    try {
+        # before the refresher starts: native output is decoded with this encoding
+        $utf8 = New-Object Text.UTF8Encoding $false
+        [Console]::OutputEncoding = $utf8
+        [Console]::InputEncoding = $utf8
+        # Ctrl+C becomes a key, so the loop can exit cleanly with 130
+        [Console]::TreatControlCAsInput = $true
+        [Console]::Out.Write($script:Esc + '[?1049h' + $script:Esc + '[?25l')
+    }
+    catch {
+        Exit-Tui $saved
+        throw
+    }
+    return $saved
+}
+
+# Every step is tried on its own: one failed restore must not block the others.
+function Exit-Tui([hashtable]$Saved) {
+    if ($null -eq $Saved -or $Saved.Done) { return }
+    $Saved.Done = $true
+    try { [Console]::Out.Write($script:Esc + '[?7h' + $script:Esc + '[?2026l' + $script:Esc + '[?25h' + $script:Esc + '[?1049l') } catch { }
+    if ($null -ne $Saved.OutputEncoding) { try { [Console]::OutputEncoding = $Saved.OutputEncoding } catch { } }
+    if ($null -ne $Saved.InputEncoding) { try { [Console]::InputEncoding = $Saved.InputEncoding } catch { } }
+    if ($null -ne $Saved.TreatControlCAsInput) { try { [Console]::TreatControlCAsInput = $Saved.TreatControlCAsInput } catch { } }
+    if ($null -ne $Saved.CursorVisible) { try { [Console]::CursorVisible = $Saved.CursorVisible } catch { } }
+}
+
+# ---------------- KEYS ----------------
+
+function Test-InterruptKey([ConsoleKeyInfo]$Key) {
+    if ($Key.KeyChar -eq [char]3) { return $true }
+    return ($Key.Key -eq [ConsoleKey]::C -and ($Key.Modifiers -band [ConsoleModifiers]::Control))
+}
+
+# Like bash move_to: clamped to the rows, and the selection key follows.
+function Set-Selection([hashtable]$S, [int]$Index) {
+    $rows = @($S.View.Rows)
+    if ($rows.Count -eq 0) {
+        # the key is kept, like Select-ViewRow, so the container is selected again when the rows come back
+        $S.Selected = 0
+        return
+    }
+    $S.Selected = [Math]::Max(0, [Math]::Min($Index, $rows.Count - 1))
+    $S.CurKey = [string]$rows[$S.Selected].Key
+}
+
+# A different key changes the sort key, the same key reverses the direction.
+function Set-Sort([hashtable]$S, [string]$Sort) {
+    if ($S.Sort -ceq $Sort) { $S.SortRev = -not $S.SortRev }
+    else {
+        $S.Sort = $Sort
+        $S.SortRev = $false
+    }
+    $S.NeedView = $true
+}
+
+# Applies a key to the state. Returns '' or the command the main loop must run.
+function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+
+    # Navigation and ESC work in every mode, like the escape sequences in bash.
+    switch ($Key.Key) {
+        ([ConsoleKey]::UpArrow) { Set-Selection $S ($S.Selected - 1); return '' }
+        ([ConsoleKey]::DownArrow) { Set-Selection $S ($S.Selected + 1); return '' }
+        ([ConsoleKey]::PageUp) { Set-Selection $S ($S.Selected - 10); return '' }
+        ([ConsoleKey]::PageDown) { Set-Selection $S ($S.Selected + 10); return '' }
+        ([ConsoleKey]::Home) { Set-Selection $S 0; return '' }
+        ([ConsoleKey]::End) { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
+        ([ConsoleKey]::Escape) {
+            if ($S.FilterEdit -or $S.Filter) {
+                $S.Filter = ''
+                $S.FilterEdit = $false
+                $S.NeedView = $true
+            }
+            return ''
+        }
+    }
+
+    $c = $Key.KeyChar
+    if ($S.FilterEdit) {
+        if ($Key.Key -eq [ConsoleKey]::Enter) { $S.FilterEdit = $false }
+        elseif ($Key.Key -eq [ConsoleKey]::Backspace -or $c -eq [char]8 -or $c -eq [char]127) {
+            if ($S.Filter.Length -gt 0) { $S.Filter = $S.Filter.Substring(0, $S.Filter.Length - 1) }
+            $S.NeedView = $true
+        }
+        # a lone surrogate would leave half a character in the filter
+        elseif ($c -ne [char]0 -and -not [char]::IsControl($c) -and -not [char]::IsSurrogate($c)) {
+            if ($S.Filter.Length -lt 40) { $S.Filter += [string]$c }
+            $S.NeedView = $true
+        }
+        return ''
+    }
+
+    switch -CaseSensitive ([string]$c) {
+        'q' { return 'quit' }
+        'j' { Set-Selection $S ($S.Selected + 1); return '' }
+        'k' { Set-Selection $S ($S.Selected - 1); return '' }
+        'g' { Set-Selection $S 0; return '' }
+        'G' { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
+        'c' { Set-Sort $S 'cpu'; return '' }
+        'm' { Set-Sort $S 'mem'; return '' }
+        'n' { Set-Sort $S 'name'; return '' }
+        '/' { $S.FilterEdit = $true; return '' }
+        'a' { $S.ShowAll = -not $S.ShowAll; $S.NeedView = $true; return '' }
+        't' { $S.Group = -not $S.Group; $S.NeedView = $true; return '' }
+        '?' { return 'help' }
+        'h' { return 'help' }
+        'l' { return 'logs' }
+        'L' { return 'logview' }
+        's' { return 'shell' }
+        'i' { return 'inspect' }
+        'S' { return 'startstop' }
+        'p' { return 'pause' }
+        'x' { return 'kill' }
+        'd' { return 'remove' }
+        'r' { return 'restart' }
+    }
+    return ''
+}
+
+# ---------------- HELP ----------------
+
+function Get-HelpLines([string]$Self) {
+    $b = $script:Bold
+    $r = $script:Reset
+    $d = $script:Dim
+    return @(
+        "$b $Self $($script:Sym.Dash) keys$r"
+        ''
+        "$b Navigation$r"
+        "   $($script:Sym.KeyUp) $($script:Sym.KeyDown)  k j        previous / next row"
+        '   PgUp PgDn       page                  g G  Home End   top / bottom of the list'
+        ''
+        "$b View$r"
+        '   c  m  n         sort by CPU / MEM / name; the same key again reverses the order'
+        '   /               filter on name and project (Enter applies, ESC cancels or clears)'
+        '   a               show / hide stopped containers'
+        '   t               group by compose project'
+        ''
+        "$b Container$r"
+        '   l               live logs (q or ESC to go back)'
+        '   L               logs in a viewer, to scroll and search (q to go back)'
+        '   s               shell in the container    i   inspect'
+        '   S               start / stop              p   pause / unpause'
+        '   r               restart                   x   kill'
+        '   d               remove (forced if active)'
+        ''
+        "$b Group (project row, with groups on)$r"
+        '   S               start / stop all the containers of the project'
+        '   r               restart all the containers of the project'
+        ''
+        '   ? h             this help                 q   quit'
+        ''
+        "$d Initial sort key: KONTOP_SORT=name|cpu|mem variable$r"
+        ''
+        "$d Press any key to go back...$r"
+    )
+}
+
+# Returns the key that closed the help: a Ctrl+C there still quits.
+function Show-Help([string]$Self) {
+    $text = $script:Esc + '[2J' + $script:Esc + '[H' + ((Get-HelpLines $Self) -join "`r`n") + "`r`n"
+    [Console]::Out.Write($text)
+    return [Console]::ReadKey($true)
+}
+
+# ---------------- MAIN ----------------
+
 function Start-Kontop {
-    return 0
+    # fail fast: a non-terminating error must not leave the loop half-working
+    $ErrorActionPreference = 'Stop'
+    try {
+        $sort = Resolve-SortSetting ([string]$env:KONTOP_SORT)
+        $names = @('docker', 'podman')
+        if ($env:CONTAINER_ENGINE) { $names += [string]$env:CONTAINER_ENGINE }
+        # Application only: the refresher runspace would not see aliases or functions
+        $installed = @($names | Where-Object { $null -ne (Get-Command -Name $_ -CommandType Application -ErrorAction SilentlyContinue) })
+        $engine = Select-Engine ([string]$env:CONTAINER_ENGINE) $PSCommandPath ([string[]]$installed)
+    }
+    catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        return 1
+    }
+    if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) {
+        [Console]::Error.WriteLine('Error: an interactive terminal is required.')
+        return 1
+    }
+    $notReady = Test-EngineReady $engine
+    if ($notReady) {
+        [Console]::Error.WriteLine($notReady)
+        return 1
+    }
+    $cores = Get-CoreCount $engine
+
+    $S = @{
+        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores
+        View = $null; Selected = 0; Offset = 0; CurKey = ''
+        Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
+        ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
+    }
+    $code = 0
+    $failure = $null
+    $saved = $null
+    $refresher = $null
+    try {
+        $saved = Enter-Tui
+        $refresher = Start-Refresher $engine
+        $shared = $refresher.Shared
+        # at most ~1 s, so the list is already filled at the first draw
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($shared.Version -eq 0 -and $wait.ElapsedMilliseconds -lt 1000) { Start-Sleep -Milliseconds 20 }
+
+        $prev = @()
+        $lastVersion = -1
+        $lastError = ''
+        $lastW = -1
+        $lastH = -1
+        $redraw = $true
+        :main while ($true) {
+            $now = [datetime]::Now
+            # Version first: a snapshot read after it is at least that new
+            $version = [int]$shared.Version
+            # a failed round does not bump Version, so the error is read every time
+            $err = [string]$shared.Error
+            if ($err -and $err -cne $lastError) {
+                $S.Msg = $err
+                $S.MsgTime = $now
+                $redraw = $true
+            }
+            $lastError = $err
+            $w = [Console]::WindowWidth
+            $h = [Math]::Max(1, [Console]::WindowHeight)
+            if ($w -ne $lastW -or $h -ne $lastH) {
+                # after a resize everything is rewritten
+                $prev = @()
+                $lastW = $w
+                $lastH = $h
+                $redraw = $true
+            }
+            if ($S.Msg -and ($now - $S.MsgTime).TotalSeconds -ge $script:MsgTtlSeconds) { $redraw = $true }
+            if ($version -ne $lastVersion -or $S.NeedView) {
+                $S.View = Get-ViewRows @($shared.Snapshot) $S.Filter $S.ShowAll $S.Group $S.Sort $S.SortRev
+                $keys = [string[]]@($S.View.Rows | ForEach-Object { [string]$_.Key })
+                $sel = Select-ViewRow $keys $S.CurKey $S.Selected
+                $S.Selected = $sel.Selected
+                $S.CurKey = $sel.CurKey
+                $S.NeedView = $false
+                $lastVersion = $version
+                $redraw = $true
+            }
+            if ($redraw) {
+                $lines = @(New-Frame $S $w $h $now)
+                # the frame has a minimum height; more lines than the window would scroll it
+                if ($lines.Count -gt $h) { $lines = @($lines[0..($h - 1)]) }
+                $out = Get-FrameDiff $lines $prev
+                if ($out) { [Console]::Out.Write($out) }
+                $prev = $lines
+                $redraw = $false
+            }
+
+            # up to 100 ms for a key, then every queued key before the next draw (keys held down)
+            $tick = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+            while ([Console]::KeyAvailable) {
+                $cmd = Invoke-KeyCommand $S ([Console]::ReadKey($true))
+                $redraw = $true
+                switch ($cmd) {
+                    '' { }
+                    'quit' { $code = 0; break main }
+                    'interrupt' { $code = 130; break main }
+                    'help' {
+                        $k = Show-Help $S.Self
+                        if (Test-InterruptKey $k) { $code = 130; break main }
+                        # the help used the screen: every line is rewritten
+                        $prev = @()
+                    }
+                    default {
+                        $S.Msg = "${cmd}: not implemented yet"
+                        $S.MsgTime = [datetime]::Now
+                    }
+                }
+            }
+        }
+    }
+    catch { $failure = $_ }
+    finally {
+        Stop-Refresher $refresher
+        Exit-Tui $saved
+    }
+    if ($null -ne $failure) {
+        # written after the restore, so it lands on the normal screen
+        $text = ConvertTo-PrintableAscii $failure.Exception.Message
+        if (-not $text.StartsWith('Error: ', [StringComparison]::Ordinal)) { $text = 'Error: ' + $text }
+        [Console]::Error.WriteLine($text)
+        return 1
+    }
+    return $code
 }
 
 if ($MyInvocation.InvocationName -ne '.') { exit (Start-Kontop) }
