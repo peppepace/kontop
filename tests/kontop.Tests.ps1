@@ -766,6 +766,74 @@ Add-Test 'Get-FrameDiff returns only the changed lines' {
     Assert-True ((Get-FrameDiff @('a') $null).Contains('a')) 'no previous frame'
 }
 
+# ---------------- STARTUP CONFIGURATION ----------------
+
+Add-Test 'Resolve-SortSetting defaults to name and accepts name, cpu, mem in any case' {
+    Assert-Equal 'name' (Resolve-SortSetting '') 'empty'
+    Assert-Equal 'name' (Resolve-SortSetting $null) 'null'
+    Assert-Equal 'cpu' (Resolve-SortSetting 'CPU') 'CPU'
+    Assert-Equal 'mem' (Resolve-SortSetting 'Mem') 'Mem'
+    Assert-Equal 'name' (Resolve-SortSetting 'NAME') 'NAME'
+}
+
+Add-Test 'Resolve-SortSetting rejects other values with the bash message' {
+    $msg = ''
+    try { [void](Resolve-SortSetting 'x') } catch { $msg = $_.Exception.Message }
+    Assert-Equal "Error: invalid KONTOP_SORT='x' (allowed values: name, cpu, mem)." $msg 'message'
+}
+
+Add-Test 'Select-Engine prefers docker, or podman when the script name starts with p' {
+    Assert-Equal 'docker' (Select-Engine '' 'kontop' @('docker', 'podman')) 'default'
+    Assert-Equal 'podman' (Select-Engine '' 'ptop' @('docker', 'podman')) 'p prefix'
+    Assert-Equal 'podman' (Select-Engine '' 'C:\tools\PTOP.ps1' @('docker', 'podman')) 'path, extension, case'
+    Assert-Equal 'docker' (Select-Engine '' 'kontop.ps1' @('docker', 'podman')) 'kontop.ps1'
+    Assert-Equal 'podman' (Select-Engine '' 'kontop' @('podman')) 'only podman'
+    Assert-Equal 'docker' (Select-Engine '' 'ptop' @('docker')) 'only docker, p prefix'
+    Assert-Equal 'docker' (Select-Engine '' '' @('docker', 'podman')) 'empty name'
+}
+
+Add-Test 'Select-Engine honours the requested engine and fails clearly' {
+    Assert-Equal 'podman' (Select-Engine 'podman' 'kontop' @('docker', 'podman')) 'requested wins'
+    Assert-Equal 'podman' (Select-Engine 'podman' 'kontop' @('Docker', 'PODMAN')) 'case-insensitive'
+    $msg = ''
+    try { [void](Select-Engine 'podman' 'kontop' @('docker')) } catch { $msg = $_.Exception.Message }
+    Assert-Equal "Error: 'podman' not found in PATH." $msg 'requested missing'
+    $msg = ''
+    try { [void](Select-Engine '' 'kontop' @()) } catch { $msg = $_.Exception.Message }
+    Assert-Equal "Error: neither 'podman' nor 'docker' found in PATH." $msg 'none installed'
+}
+
+Add-Test 'Get-CoreCount uses NCPU, then Host.CPUs, then the host processor count' {
+    $calls = New-Object System.Collections.Generic.List[string]
+    $ok = { param([string[]]$Arguments) $calls.Add($Arguments -join ' '); [pscustomobject]@{ ExitCode = 0; Out = @('8'); Err = @() } }
+    Assert-Equal 8 (Get-CoreCount 'docker' $ok) 'NCPU'
+    Assert-Equal 'info --format {{.NCPU}}' $calls[0] 'arguments'
+    $second = {
+        param([string[]]$Arguments)
+        if ($Arguments[2] -eq '{{.NCPU}}') { return [pscustomobject]@{ ExitCode = 0; Out = @(''); Err = @() } }
+        return [pscustomobject]@{ ExitCode = 0; Out = @('4'); Err = @() }
+    }
+    Assert-Equal 4 (Get-CoreCount 'podman' $second) 'Host.CPUs after empty NCPU'
+    $bad = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 0; Out = @('abc'); Err = @() } }
+    Assert-Equal ([Environment]::ProcessorCount) (Get-CoreCount 'docker' $bad) 'not a number'
+    $zero = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 0; Out = @('0'); Err = @() } }
+    Assert-Equal ([Environment]::ProcessorCount) (Get-CoreCount 'docker' $zero) 'zero'
+    $fail = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @('8'); Err = @('boom') } }
+    Assert-Equal ([Environment]::ProcessorCount) (Get-CoreCount 'docker' $fail) 'failing engine'
+}
+
+Add-Test 'Test-EngineReady is empty on success and reports the last ASCII line of stderr on failure' {
+    $ok = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 0; Out = @(); Err = @() } }
+    Assert-Equal '' (Test-EngineReady 'docker' $ok) 'ok'
+    $bad = { param([string[]]$Arguments)
+        [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @('first line', ('cannot connect ' + [char]0xE8 + ' daemon' + [char]0x2014 + 'down'), '') } }
+    Assert-Equal "Error: 'docker ps' is not responding: cannot connect  daemondown" (Test-EngineReady 'docker' $bad) 'last line'
+    $one = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @("a`r`nb") } }
+    Assert-Equal "Error: 'podman ps' is not responding: b" (Test-EngineReady 'podman' $one) 'multi-line record'
+    $silent = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @() } }
+    Assert-Equal "Error: 'docker ps' is not responding: " (Test-EngineReady 'docker' $silent) 'no stderr'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.

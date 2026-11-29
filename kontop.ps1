@@ -741,6 +741,69 @@ function Get-FrameDiff([string[]]$Lines, [string[]]$Previous) {
     return $script:FrameBegin + $sb.ToString() + $script:FrameEnd
 }
 
+# ---------------- STARTUP CONFIGURATION ----------------
+
+# Initial sort key from KONTOP_SORT (empty means name).
+function Resolve-SortSetting([string]$Value) {
+    if ($Value -eq '') { return 'name' }
+    foreach ($key in @('name', 'cpu', 'mem')) {
+        if ($Value -ieq $key) { return $key }
+    }
+    throw "Error: invalid KONTOP_SORT='$Value' (allowed values: name, cpu, mem)."
+}
+
+# $Installed is the list of engines found in PATH (the caller builds it with Get-Command).
+function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Installed) {
+    $found = @($Installed | Where-Object { $_ })
+    if ($Requested -ne '') {
+        foreach ($e in $found) {
+            if ($e -ieq $Requested) { return $Requested }
+        }
+        throw "Error: '$Requested' not found in PATH."
+    }
+    # Name the script was launched with, without path or extension: a name
+    # starting with 'p' (e.g. a copy called ptop) prefers podman.
+    $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
+    $self = $self -replace '[^A-Za-z0-9_-]', ''
+    if ($self -eq '') { $self = 'kontop' }
+    if ($self.StartsWith('p', [StringComparison]::OrdinalIgnoreCase)) { $preference = @('podman', 'docker') }
+    else { $preference = @('docker', 'podman') }
+    foreach ($p in $preference) {
+        foreach ($e in $found) {
+            if ($e -ieq $p) { return $p }
+        }
+    }
+    throw "Error: neither 'podman' nor 'docker' found in PATH."
+}
+
+# Asks the engine for its CPU count: with Docker Desktop or podman machine the
+# containers run in a VM whose count differs from the host's.
+function Get-CoreCount([string]$Engine, [scriptblock]$Invoker) {
+    if ($null -eq $Invoker) { $Invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments } }
+    foreach ($field in @('{{.NCPU}}', '{{.Host.CPUs}}')) {
+        $r = & $Invoker @('info', '--format', $field)
+        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
+            $text = ([string]$r.Out[0]).Trim()
+            if ($text -match '^[1-9][0-9]*$') {
+                return [int]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
+            }
+        }
+    }
+    return [Environment]::ProcessorCount
+}
+
+# The engine must answer BEFORE entering the interface: otherwise only an empty
+# list would show up, with no clue why. Returns '' when ready, else the error text.
+function Test-EngineReady([string]$Engine, [scriptblock]$Invoker) {
+    if ($null -eq $Invoker) { $Invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments } }
+    $r = & $Invoker @('ps', '-q')
+    if ($r.ExitCode -eq 0) { return '' }
+    $lines = @((@($r.Err) -join "`n") -split '\r?\n' | Where-Object { $_ -ne '' })
+    $last = ''
+    if ($lines.Count -gt 0) { $last = ConvertTo-PrintableAscii ([string]$lines[$lines.Count - 1]) }
+    return "Error: '$Engine ps' is not responding: $last"
+}
+
 function Start-Kontop {
     return 0
 }
