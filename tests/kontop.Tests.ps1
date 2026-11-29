@@ -238,6 +238,184 @@ Add-Test 'Protect-LogLine does not recompose across removed controls' {
     Assert-Filtered '[31m' "$e[3$([char]0x9B)1m" 'C1 inside a would-be sequence'
 }
 
+# ---------------- ENGINE AND SNAPSHOT ----------------
+
+$script:TabChar = [string][char]9
+
+function New-PsLine([string[]]$Fields) { return ($Fields -join $script:TabChar) }
+
+Add-Test 'Get-PsFormat and Get-StatsFormat' {
+    $with = Get-PsFormat $true
+    Assert-Equal ('{{.ID}}' + "`t" + '{{.Names}}' + "`t" + '{{.State}}' + "`t" + 'S:{{.Status}}' + "`t" + '{{.Image}}' + "`t" + 'P:{{.Ports}}' + "`t" + 'L:{{.Label `com.docker.compose.project`}}') $with 'ps format with label'
+    Assert-True (-not $with.Contains('"')) 'ps format has no double quote'
+    Assert-Equal ('{{.ID}}' + "`t" + '{{.Names}}' + "`t" + '{{.State}}' + "`t" + 'S:{{.Status}}' + "`t" + '{{.Image}}' + "`t" + 'P:{{.Ports}}') (Get-PsFormat $false) 'ps format without label'
+    Assert-Equal ('{{.ID}}' + "`t" + '{{.CPUPerc}}' + "`t" + '{{.MemPerc}}' + "`t" + '{{.MemUsage}}' + "`t" + '{{.PIDS}}' + "`t" + '{{.NetIO}}' + "`t" + '{{.BlockIO}}') (Get-StatsFormat 'PIDS') 'stats format'
+    Assert-True ((Get-StatsFormat 'PIDs').Contains('{{.PIDs}}')) 'stats format PIDs'
+}
+
+Add-Test 'ConvertTo-Snapshot active container with stats' {
+    $arrow = [string][char]0x2192
+    $ps = @(New-PsLine @('abc123', 'web', 'running', 'S:Up 5 minutes (healthy)', 'quay.io/x/web:1.0', 'P:0.0.0.0:8080->80/tcp', 'L:shop'))
+    $st = @(New-PsLine @('abc123', '12.5%', '3.0%', '10MiB / 1GiB', '7', '1kB / 2kB', '0B / 0B'))
+    $s = @(ConvertTo-Snapshot $ps $st)
+    Assert-Equal 1 $s.Count 'rows'
+    Assert-Equal 'web' $s[0].Name 'Name'
+    Assert-Equal 'abc123' $s[0].Id 'Id'
+    Assert-Equal 'running' $s[0].State 'State'
+    Assert-Equal 'healthy' $s[0].Health 'Health'
+    Assert-Equal '12.5%' $s[0].Cpu 'Cpu'
+    Assert-Equal '3.0%' $s[0].Mem 'Mem'
+    Assert-Equal '10MiB / 1GiB' $s[0].MemUsage 'MemUsage'
+    Assert-Equal '7' $s[0].Pids 'Pids'
+    Assert-Equal '1kB / 2kB' $s[0].Net 'Net'
+    Assert-Equal '0B / 0B' $s[0].Block 'Block'
+    Assert-Equal "8080${arrow}80" $s[0].Ports 'Ports'
+    Assert-Equal 'web:1.0' $s[0].Image 'Image'
+    Assert-Equal '5m' $s[0].Uptime 'Uptime'
+    Assert-Equal 'shop' $s[0].Project 'Project'
+}
+
+Add-Test 'ConvertTo-Snapshot ignores stale stats of a stopped container' {
+    $ps = @(New-PsLine @('abc123', 'web', 'exited', 'S:Exited (0) 2 hours ago', 'web:1', 'P:', 'L:'))
+    $st = @(New-PsLine @('abc123', '12.5%', '3.0%', '10MiB / 1GiB', '7', '1kB / 2kB', '0B / 0B'))
+    $s = @(ConvertTo-Snapshot $ps $st)
+    foreach ($f in @('Cpu', 'Mem', 'MemUsage', 'Pids', 'Net', 'Block', 'Uptime', 'Ports', 'Health')) {
+        Assert-Equal '-' $s[0].$f $f
+    }
+}
+
+Add-Test 'ConvertTo-Snapshot without project label' {
+    $with = New-PsLine @('a1', 'one', 'running', 'S:Up 1 second', 'img', 'P:', 'L:')
+    $without = New-PsLine @('b2', 'two', 'running', 'S:Up 1 second', 'img', 'P:')
+    $s = @(ConvertTo-Snapshot @($with, $without) @())
+    Assert-Equal 2 $s.Count 'rows'
+    Assert-Equal '-' $s[0].Project 'empty label'
+    Assert-Equal '-' $s[1].Project 'missing label field'
+    Assert-Equal '-' $s[1].Cpu 'no stats line'
+}
+
+Add-Test 'ConvertTo-Snapshot sanitizes engine text' {
+    $esc = [string][char]27
+    $ps = @(New-PsLine @('a1', "we${esc}[31mb", 'running', 'S:Up 1 second', 'img', 'P:', "L:my proj${esc}"))
+    $s = @(ConvertTo-Snapshot $ps @())
+    Assert-Equal 'we[31mb' $s[0].Name 'escape removed from name'
+    Assert-Equal 'my_proj' $s[0].Project 'project alphabet'
+}
+
+Add-Test 'ConvertTo-Snapshot skips blank lines and rows without id or name' {
+    $ps = @('', (New-PsLine @('', 'x', 'running', 'S:', 'i', 'P:')), (New-PsLine @('a1', '', 'running', 'S:', 'i', 'P:')), (New-PsLine @('a2', 'ok', 'running', 'S:', 'i', 'P:')))
+    $s = @(ConvertTo-Snapshot $ps @())
+    Assert-Equal 1 $s.Count 'rows'
+    Assert-Equal 'ok' $s[0].Name 'Name'
+}
+
+Add-Test 'ConvertTo-Snapshot with no input returns no rows' {
+    Assert-Equal 0 @(ConvertTo-Snapshot @() @()).Count 'rows'
+}
+
+Add-Test 'Update-Snapshot publishes snapshot, version and clears error' {
+    $invoker = {
+        param([string[]]$Arguments)
+        $t = [string][char]9
+        if ($Arguments[0] -eq 'ps') {
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:', 'L:p') -join $t) }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
+    }
+    $shared = @{ Error = 'old' }
+    Update-Snapshot $shared $invoker $true
+    Assert-Equal 1 $shared.Version 'version after first round'
+    Assert-Equal '' $shared.Error 'error cleared'
+    Assert-Equal 1 @($shared.Snapshot).Count 'rows'
+    Assert-Equal '1.0%' @($shared.Snapshot)[0].Cpu 'cpu'
+    Assert-Equal 1 @($shared.StatsLines).Count 'stats lines kept'
+    Update-Snapshot $shared $invoker $false
+    Assert-Equal 2 $shared.Version 'version after second round'
+    Assert-Equal '1.0%' @($shared.Snapshot)[0].Cpu 'cpu from the last stats'
+}
+
+Add-Test 'Update-Snapshot falls back to the ps format without label' {
+    $invoker = {
+        param([string[]]$Arguments)
+        $t = [string][char]9
+        $a = $Arguments -join ' '
+        if ($a.Contains('com.docker.compose.project')) {
+            return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('bad template'); Out = [string[]]@() }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:') -join $t) }
+    }
+    $shared = @{}
+    Update-Snapshot $shared $invoker $false
+    Assert-Equal $false $shared.PsLabel 'PsLabel'
+    Assert-Equal 1 @($shared.Snapshot).Count 'rows'
+    Assert-Equal '-' @($shared.Snapshot)[0].Project 'project'
+}
+
+Add-Test 'Update-Snapshot keeps the label when ps fails either way' {
+    $invoker = {
+        param([string[]]$Arguments)
+        return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('daemon down'); Out = [string[]]@() }
+    }
+    $shared = @{}
+    Update-Snapshot $shared $invoker $false
+    Assert-Equal $true $shared.PsLabel 'PsLabel restored'
+    Assert-Equal 0 @($shared.Snapshot).Count 'rows'
+}
+
+Add-Test 'Update-Snapshot switches the PID field name' {
+    $invoker = {
+        param([string[]]$Arguments)
+        $t = [string][char]9
+        if ($Arguments[0] -eq 'ps') {
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:', 'L:p') -join $t) }
+        }
+        if (($Arguments -join ' ') -cmatch '\.PIDS\}') {
+            return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('bad field'); Out = [string[]]@() }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
+    }
+    $shared = @{}
+    Update-Snapshot $shared $invoker $true
+    Assert-Equal 'PIDs' $shared.PidsField 'PidsField'
+    Assert-Equal '3' @($shared.Snapshot)[0].Pids 'pids'
+    Update-Snapshot $shared $invoker $true
+    Assert-Equal 'PIDs' $shared.PidsField 'PidsField kept'
+}
+
+Add-Test 'Update-Snapshot reports an exception and keeps the previous snapshot' {
+    $invoker = { param([string[]]$Arguments) throw "engine gone$([char]0xE8)" }
+    $old = @([pscustomobject]@{ Name = 'old' })
+    $shared = @{ Snapshot = $old; Version = 4; Error = '' }
+    Update-Snapshot $shared $invoker $true
+    Assert-True ($shared.Error.Length -gt 0) 'error set'
+    Assert-True ($shared.Error -cmatch '^[\x20-\x7E]+$') 'error is printable ASCII'
+    Assert-True ([object]::ReferenceEquals($old, $shared.Snapshot)) 'snapshot untouched'
+    Assert-Equal 4 $shared.Version 'version untouched'
+}
+
+Add-Test 'Invoke-Engine rejects a double quote in an argument' {
+    $threw = $false
+    try { [void](Invoke-Engine 'docker' @('ps', '--format', '{{"x"}}')) }
+    catch { $threw = $true }
+    Assert-True $threw 'no exception'
+}
+
+Add-Test 'Invoke-Engine separates stdout, stderr and exit code' {
+    $r = Invoke-Engine 'cmd' @('/c', 'echo out1& echo err1 1>&2& exit 3')
+    Assert-Equal 3 $r.ExitCode 'ExitCode'
+    Assert-Equal 'out1' (@($r.Out)[0]).Trim() 'Out'
+    Assert-Equal 1 @($r.Out).Count 'Out count'
+    Assert-Equal 'err1' (@($r.Err)[0]).Trim() 'Err'
+    Assert-Equal 1 @($r.Err).Count 'Err count'
+}
+
+Add-Test 'Invoke-Engine reports success' {
+    $r = Invoke-Engine 'cmd' @('/c', 'echo hello')
+    Assert-Equal 0 $r.ExitCode 'ExitCode'
+    Assert-Equal 'hello' (@($r.Out)[0]).Trim() 'Out'
+    Assert-Equal 0 @($r.Err).Count 'Err count'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.

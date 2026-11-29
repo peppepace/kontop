@@ -190,6 +190,154 @@ function Protect-LogLine([string]$Line) {
     return [regex]::Replace($Line, '(\x1B\[[0-9;]*m)|[\x00-\x08\x0B-\x1F\x7F-\x9F]', '$1')
 }
 
+# ---------------- ENGINE ----------------
+# Everything in this section runs in the refresher runspace: no $script: variables.
+
+# 'ps -a' is the primary source (it includes stopped containers); 'stats' gives
+# the metrics of running containers only, joined by ID. Separators are real TABs,
+# so they do not depend on how the engine reads "\t". Fields that may be empty
+# carry a prefix (S: P: L:) so a split can never shift the columns.
+# The label uses the Go raw string (backticks): a double quote in an argument
+# is mangled differently by Windows PowerShell 5.1 and 7 when calling a native command.
+function Get-PsFormat([bool]$WithLabel) {
+    $tab = [string][char]9
+    $f = '{{.ID}}' + $tab + '{{.Names}}' + $tab + '{{.State}}' + $tab + 'S:{{.Status}}' + $tab + '{{.Image}}' + $tab + 'P:{{.Ports}}'
+    if ($WithLabel) { $f += $tab + 'L:{{.Label `com.docker.compose.project`}}' }
+    return $f
+}
+
+# The PID field is .PIDS in podman and .PIDs in docker: an unknown field makes the whole command fail.
+function Get-StatsFormat([string]$PidsField) {
+    $tab = [string][char]9
+    return '{{.ID}}' + $tab + '{{.CPUPerc}}' + $tab + '{{.MemPerc}}' + $tab + '{{.MemUsage}}' + $tab + '{{.' + $PidsField + '}}' + $tab + '{{.NetIO}}' + $tab + '{{.BlockIO}}'
+}
+
+# Runs the engine and collects stdout, stderr (as text) and the exit code, without printing anything.
+function Invoke-Engine([string]$Engine, [string[]]$Arguments) {
+    foreach ($a in $Arguments) {
+        if ($a.Contains('"')) { throw "Engine argument contains a double quote: $a" }
+    }
+    # Windows PowerShell 5.1 turns stderr lines into ErrorRecords: with the caller's
+    # 'Stop' preference the first one would abort the call.
+    $ErrorActionPreference = 'Continue'
+    $global:LASTEXITCODE = 0
+    $items = @(& $Engine @Arguments 2>&1)
+    $code = $LASTEXITCODE
+    $out = New-Object System.Collections.Generic.List[string]
+    $err = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $items) {
+        if ($item -is [System.Management.Automation.ErrorRecord]) { $err.Add($item.ToString()) }
+        else { $out.Add([string]$item) }
+    }
+    return [pscustomobject]@{ ExitCode = [int]$code; Out = $out.ToArray(); Err = $err.ToArray() }
+}
+
+# ---------------- SNAPSHOT ----------------
+
+function Get-SplitField([string[]]$Fields, [int]$Index) {
+    if ($Index -lt $Fields.Length) { return $Fields[$Index] }
+    return ''
+}
+
+function Get-OrDash([string]$Text) {
+    if ($Text -eq '') { return '-' }
+    return $Text
+}
+
+# Joins the 'ps' lines with the latest 'stats' lines by container ID: one row per container.
+function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
+    $tab = [char]9
+    # first line wins, like the first match in the bash version
+    $stats = @{}
+    foreach ($line in $StatsLines) {
+        $f = (Remove-ControlChar $line).Split($tab, 7)
+        if ($f[0] -ne '' -and -not $stats.ContainsKey($f[0])) { $stats[$f[0]] = $f }
+    }
+    foreach ($raw in $PsLines) {
+        # nothing from the engine may carry control characters to the screen (CWE-150)
+        $f = (Remove-ControlChar $raw).Split($tab, 7)
+        $id = Get-SplitField $f 0
+        $name = Get-SplitField $f 1
+        if ($id -eq '' -or $name -eq '') { continue }
+        $status = Get-SplitField $f 3
+        if ($status.StartsWith('S:', [StringComparison]::Ordinal)) { $status = $status.Substring(2) }
+        $ports = Get-SplitField $f 5
+        if ($ports.StartsWith('P:', [StringComparison]::Ordinal)) { $ports = $ports.Substring(2) }
+        $project = Get-SplitField $f 6
+        if ($project.StartsWith('L:', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
+        $state = Get-NormalizedState (Get-SplitField $f 2)
+        $active = Test-ActiveState $state
+        $uptime = '-'
+        if ($active) { $uptime = Format-Uptime $status }
+        # right after a stop the stats still hold the last sampling: metrics only if active
+        $m = @('', '', '', '', '', '')
+        if ($active -and $stats.ContainsKey($id)) {
+            $s = $stats[$id]
+            for ($i = 0; $i -lt 6; $i++) { $m[$i] = Get-SplitField $s ($i + 1) }
+        }
+        [pscustomobject]@{
+            Name     = $name
+            Id       = $id
+            State    = $state
+            Health   = Get-HealthStatus $state $status
+            Cpu      = Get-OrDash $m[0]
+            Mem      = Get-OrDash $m[1]
+            MemUsage = Get-OrDash $m[2]
+            Pids     = Get-OrDash $m[3]
+            Net      = Get-OrDash $m[4]
+            Block    = Get-OrDash $m[5]
+            Ports    = Format-Ports $ports
+            Image    = Format-Image (Get-SplitField $f 4)
+            Uptime   = $uptime
+            Project  = ConvertTo-SafeProject $project
+        }
+    }
+}
+
+# One round of the refresher. The format fallbacks (no label, other PID field name)
+# are remembered in $Shared for the following rounds. The snapshot is assigned
+# once, so the UI never sees a half-built one.
+function Update-Snapshot([hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithStats) {
+    try {
+        if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
+        if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
+        if (-not $Shared.ContainsKey('StatsLines')) { $Shared.StatsLines = @() }
+
+        $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $Shared.PsLabel))
+        $r = & $Invoker $psArgs
+        if ($r.ExitCode -ne 0 -and $Shared.PsLabel) {
+            # the engine may not know '.Label': if it works without it, groups are given up
+            $Shared.PsLabel = $false
+            $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $false))
+            $r = & $Invoker $psArgs
+            if ($r.ExitCode -ne 0) { $Shared.PsLabel = $true }
+        }
+        $psLines = @()
+        if ($r.ExitCode -eq 0) { $psLines = @($r.Out) }
+
+        if ($WithStats) {
+            $statsArgs = [string[]]@('stats', '--no-stream', '--format', (Get-StatsFormat $Shared.PidsField))
+            $r = & $Invoker $statsArgs
+            if ($r.ExitCode -ne 0) {
+                $other = 'PIDS'
+                if ($Shared.PidsField -ceq 'PIDS') { $other = 'PIDs' }
+                $statsArgs = [string[]]@('stats', '--no-stream', '--format', (Get-StatsFormat $other))
+                $r = & $Invoker $statsArgs
+                if ($r.ExitCode -eq 0) { $Shared.PidsField = $other }
+            }
+            if ($r.ExitCode -eq 0) { $Shared.StatsLines = @($r.Out) }
+            else { $Shared.StatsLines = @() }
+        }
+
+        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines))
+        $Shared.Version = 1 + [int]$Shared.Version
+        $Shared.Error = ''
+    }
+    catch {
+        $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
+    }
+}
+
 function Start-Kontop {
     return 0
 }
