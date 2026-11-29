@@ -924,43 +924,49 @@ Add-Test 'Request-Refresh wakes the refresher for a snapshot and a stats round' 
     if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Request-Refresh wakes the refresher for a snapshot and a stats round'; return }
     $r = $null
     try {
-        $r = Start-Refresher 'docker'
-        Assert-True (Wait-Until { $r.Shared.Version -ge 2 } 5000) 'first rounds within 5 s'
-        # right after a publish the refresher waits 1 s: catch that moment
+        # the timer cannot fire during the test: only the wake can start a round
+        $r = Start-Refresher 'docker' 60000
+        Assert-True (Wait-Until { $r.Shared.Version -ge 2 } 10000) 'first snapshot and stats round'
+        # a lower bound only: with the 60 s interval honoured nothing can move here
+        Start-Sleep -Milliseconds 1500
         $v = $r.Shared.Version
-        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 3000) 'next round'
-        $v = $r.Shared.Version
+        Assert-Equal 2 $v 'no round before the wake'
         Request-Refresh $r
-        # without the wake nothing is published for about 1 s; with it, the forced snapshot and a stats round
-        Assert-True (Wait-Until { $r.Shared.Version -ge $v + 2 } 700) "two rounds after the wake (version $v -> $($r.Shared.Version))"
-        $v = $r.Shared.Version
-        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 1500) 'still cycling after the wake'
+        # the forced snapshot and then a stats round
+        Assert-True (Wait-Until { $r.Shared.Version -ge $v + 2 } 10000) "two rounds after the wake (version $v -> $($r.Shared.Version))"
     }
     finally { Stop-Refresher $r }
 }
 
-Add-Test 'Stop-Refresher ends the runspace promptly and twice is a no-op' {
-    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Stop-Refresher ends the runspace promptly and twice is a no-op'; return }
-    $r = Start-Refresher 'docker'
+Add-Test 'Refresher keeps cycling without wakes' {
+    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Refresher keeps cycling without wakes'; return }
+    $r = $null
     try {
-        Assert-True (Wait-Until { $r.Shared.Version -ge 1 } 5000) 'version within 5 s'
-        # right after a publish the refresher is in its 1 s wait: the event must cut it short
+        $r = Start-Refresher 'docker' 50
+        Assert-True (Wait-Until { $r.Shared.Version -ge 2 } 10000) 'first snapshot and stats round'
         $v = $r.Shared.Version
-        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 3000) 'next round'
+        Assert-True (Wait-Until { $r.Shared.Version -ge $v + 3 } 10000) "rounds go on (version $v -> $($r.Shared.Version))"
     }
-    finally {
-        $sw = [Diagnostics.Stopwatch]::StartNew()
-        Stop-Refresher $r
-        $elapsed = $sw.ElapsedMilliseconds
-    }
+    finally { Stop-Refresher $r }
+}
+
+Add-Test 'Stop-Refresher lets the loop end on its own and twice is a no-op' {
+    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Stop-Refresher lets the loop end on its own and twice is a no-op'; return }
+    $r = Start-Refresher 'docker' 60000
+    try { Assert-True (Wait-Until { $r.Shared.Version -ge 2 } 10000) 'first snapshot and stats round' }
+    finally { Stop-Refresher $r }
     Stop-Refresher $r
     Stop-Refresher $null
-    Assert-True ($r.PowerShell.InvocationStateInfo.State -ne 'Running') "state $($r.PowerShell.InvocationStateInfo.State)"
+    # Completed: the loop saw the flag and the event; the Stop() fallback would leave 'Stopped'
+    Assert-Equal 'Completed' ([string]$r.PowerShell.InvocationStateInfo.State) 'pipeline state'
     Assert-True $r.Shared.Stop 'stop flag'
-    Assert-True ($elapsed -lt 500) "stop took $elapsed ms"
-    $v = $r.Shared.Version
-    Start-Sleep -Milliseconds 1300
-    Assert-Equal $v $r.Shared.Version 'no round after stop'
+}
+
+Add-Test 'Request-Refresh after Stop-Refresher does not throw' {
+    $r = Start-Refresher 'kontop-no-such-engine'
+    Stop-Refresher $r
+    Request-Refresh $r
+    Request-Refresh $null
 }
 
 # ---------------- RUNNER ----------------

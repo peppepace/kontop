@@ -355,7 +355,7 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
 # Body of the refresher runspace. Like bash, it starts with a snapshot without
 # stats, so the list shows up at once and the metrics shortly after; a wake asks
 # for that again right away (e.g. after an action), with the previous metrics.
-function Invoke-RefresherLoop([string]$Engine, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake) {
+function Invoke-RefresherLoop([string]$Engine, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake, [int]$IntervalMs) {
     $ErrorActionPreference = 'Stop'
     # created here, not passed in: a scriptblock stays bound to the runspace that created it
     $invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments }
@@ -372,7 +372,7 @@ function Invoke-RefresherLoop([string]$Engine, [hashtable]$Shared, [Threading.Au
             # nobody would see the runspace die: the failure goes to the status line and the loop goes on
             $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
         }
-        $woken = $Wake.WaitOne(1000)
+        $woken = $Wake.WaitOne($IntervalMs)
         if ($woken -and -not $Shared.Stop) { $force = $true }
     }
 }
@@ -387,7 +387,8 @@ $script:RefresherFunctions = @(
 
 # The runspace gets the function definitions as text, so no script file is
 # loaded there (and the execution policy does not apply).
-function Start-Refresher([string]$Engine) {
+# IntervalMs is the pause between rounds (1 s like bash; the tests change it).
+function Start-Refresher([string]$Engine, [int]$IntervalMs = 1000) {
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     foreach ($name in $script:RefresherFunctions) {
         $cmd = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
@@ -406,12 +407,23 @@ function Start-Refresher([string]$Engine) {
             Version    = 0
         })
     $wake = New-Object Threading.AutoResetEvent -ArgumentList $false
-    $runspace = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
-    $runspace.Open()
-    $ps = [PowerShell]::Create()
-    $ps.Runspace = $runspace
-    [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('Shared', $shared).AddParameter('Wake', $wake)
-    $handle = $ps.BeginInvoke()
+    $runspace = $null
+    $ps = $null
+    try {
+        $runspace = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+        $runspace.Open()
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $runspace
+        [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('Shared', $shared).AddParameter('Wake', $wake).AddParameter('IntervalMs', $IntervalMs)
+        $handle = $ps.BeginInvoke()
+    }
+    catch {
+        # nothing half-started may survive a failed start
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $runspace) { $runspace.Dispose() }
+        $wake.Dispose()
+        throw
+    }
     return @{
         Shared     = $shared
         Wake       = $wake
