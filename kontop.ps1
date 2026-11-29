@@ -348,6 +348,130 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
     }
 }
 
+# ---------------- VIEW MODEL ----------------
+
+# Ordinal and case-insensitive: the order must not change with the culture.
+function Compare-Name([string]$A, [string]$B) {
+    return [string]::Compare($A, $B, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Filtered, grouped and sorted rows plus totals and column widths.
+function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [bool]$Group,
+                      [ValidateSet('name', 'cpu', 'mem')][string]$Sort, [bool]$SortRev) {
+    $groupTotal = @{}
+    $groupActive = @{}
+    $totalCpu = [double]0
+    $totalMem = [double]0
+    $nTotal = 0
+    $kept = New-Object System.Collections.Generic.List[object]
+    $maxName = 0
+    $maxPorts = 0
+    $maxImage = 0
+
+    foreach ($r in @($Snapshot)) {
+        if ($null -eq $r -or [string]::IsNullOrEmpty($r.Name)) { continue }
+        $nTotal++
+        $totalCpu += ConvertTo-Number $r.Cpu
+        $totalMem += ConvertTo-Number $r.Mem
+        $proj = [string]$r.Project
+        if (-not $groupTotal.ContainsKey($proj)) { $groupTotal[$proj] = 0; $groupActive[$proj] = 0 }
+        $groupTotal[$proj] = 1 + $groupTotal[$proj]
+        $active = Test-ActiveState $r.State
+        if ($active) { $groupActive[$proj] = 1 + $groupActive[$proj] }
+        elseif (-not $ShowAll) { continue }
+        if ($Filter) {
+            $inName = $r.Name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $inProj = $proj.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            if (-not ($inName -or $inProj)) { continue }
+        }
+        if ($r.Name.Length -gt $maxName) { $maxName = $r.Name.Length }
+        if ($r.Ports.Length -gt $maxPorts) { $maxPorts = $r.Ports.Length }
+        if ($r.Image.Length -gt $maxImage) { $maxImage = $r.Image.Length }
+        $metric = [double]0
+        if ($Sort -eq 'cpu') { $metric = ConvertTo-Number $r.Cpu }
+        elseif ($Sort -eq 'mem') { $metric = ConvertTo-Number $r.Mem }
+        $kept.Add([pscustomobject]@{ Item = $r; Metric = $metric })
+    }
+
+    if ($Group) { $maxName += 2 }
+    $nameWidth = [Math]::Min(40, [Math]::Max(12, $maxName))
+    $portsWidth = [Math]::Min(36, [Math]::Max(5, $maxPorts))
+    $imageWidth = [Math]::Min(28, [Math]::Max(5, $maxImage))
+
+    # Total order (the Id breaks the last ties), so the unstable List.Sort is deterministic.
+    $cmp = {
+        param($X, $Y)
+        if ($Group) {
+            $px = $X.Item.Project; $py = $Y.Item.Project
+            if ($px -ne $py) {
+                if ($px -eq '-') { return 1 }
+                if ($py -eq '-') { return -1 }
+                $c = Compare-Name $px $py
+                if ($c -ne 0) { return $c }
+            }
+        }
+        if ($Sort -eq 'name') {
+            $c = Compare-Name $X.Item.Name $Y.Item.Name
+            if ($SortRev) { $c = -$c }
+        }
+        else {
+            $c = $Y.Metric.CompareTo($X.Metric)
+            if ($SortRev) { $c = -$c }
+            if ($c -eq 0) { $c = Compare-Name $X.Item.Name $Y.Item.Name }
+        }
+        if ($c -ne 0) { return $c }
+        return [string]::CompareOrdinal($X.Item.Id, $Y.Item.Id)
+    }.GetNewClosure()
+    $kept.Sort([Comparison[object]]$cmp)
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    $prev = $null
+    foreach ($k in $kept) {
+        $proj = [string]$k.Item.Project
+        if ($Group -and $proj -ne $prev) {
+            $rows.Add([pscustomobject]@{
+                Kind = 'group'; Key = "@G:$proj"; Project = $proj
+                Total = [int]$groupTotal[$proj]; Active = [int]$groupActive[$proj]
+            })
+            $prev = $proj
+        }
+        $rows.Add([pscustomobject]@{ Kind = 'container'; Key = [string]$k.Item.Id; Item = $k.Item })
+    }
+
+    return [pscustomobject]@{
+        Rows = $rows.ToArray(); NTotal = $nTotal; NShown = $kept.Count
+        TotalCpu = $totalCpu; TotalMem = $totalMem
+        NameWidth = $nameWidth; PortsWidth = $portsWidth; ImageWidth = $imageWidth
+    }
+}
+
+# The selection follows the key, not the position.
+function Select-ViewRow([string[]]$Keys, [string]$CurKey, [int]$Selected) {
+    $list = @($Keys)
+    if ($list.Count -eq 0) { return [pscustomobject]@{ Selected = 0; CurKey = '' } }
+    if ($CurKey) {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($list[$i] -ceq $CurKey) { return [pscustomobject]@{ Selected = $i; CurKey = $CurKey } }
+        }
+    }
+    $sel = [Math]::Max(0, [Math]::Min($Selected, $list.Count - 1))
+    return [pscustomobject]@{ Selected = $sel; CurKey = $list[$sel] }
+}
+
+# Ids of a project's containers from the full snapshot: filter and 'active only' do not apply.
+function Get-GroupIds([object[]]$Snapshot, [string]$Project,
+                      [ValidateSet('active', 'inactive', 'all')][string]$Which) {
+    $ids = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Snapshot)) {
+        if ($null -eq $r -or $r.Project -cne $Project) { continue }
+        $active = Test-ActiveState $r.State
+        if ($Which -eq 'active' -and -not $active) { continue }
+        if ($Which -eq 'inactive' -and $active) { continue }
+        $ids.Add([string]$r.Id)
+    }
+    return $ids.ToArray()
+}
+
 function Start-Kontop {
     return 0
 }

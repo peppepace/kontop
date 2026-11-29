@@ -501,6 +501,137 @@ Add-Test 'Invoke-Engine reports success' {
     Assert-Equal 0 @($r.Err).Count 'Err count'
 }
 
+# ---------------- VIEW MODEL TESTS ----------------
+
+function New-Row([string]$Name, [string]$Id, [string]$State, [string]$Cpu, [string]$Project, [string]$Mem = '0%') {
+    [pscustomobject]@{
+        Name = $Name; Id = $Id; State = $State; Health = '-'; Cpu = $Cpu; Mem = $Mem; MemUsage = '-'
+        Pids = '-'; Net = '-'; Block = '-'; Ports = '-'; Image = 'img'; Uptime = '-'; Project = $Project
+    }
+}
+
+function New-ViewSnapshot {
+    return , @(
+        (New-Row 'shop-web' 'id1' 'running' '12,5%' 'shop'),
+        (New-Row 'shop-db' 'id2' 'running' '3.0%' 'shop'),
+        (New-Row 'shop-cache' 'id3' 'running' '-' 'shop'),
+        (New-Row 'blog-app' 'id4' 'running' '1.0%' 'blog'),
+        (New-Row 'blog-old' 'id5' 'exited' '0.0%' 'blog'),
+        (New-Row 'solo' 'id6' 'running' '2.0%' '-')
+    )
+}
+
+function Get-Keys($View) { return (@($View.Rows | ForEach-Object { $_.Key }) -join ',') }
+
+Add-Test 'Get-ViewRows default: groups, active only, by name' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
+    Assert-Equal '@G:blog,id4,@G:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'keys'
+    $g = $v.Rows[0]
+    Assert-Equal 'group' $g.Kind 'kind'
+    Assert-Equal 2 $g.Total 'blog total'
+    Assert-Equal 1 $g.Active 'blog active'
+    Assert-Equal 6 $v.NTotal 'NTotal'
+    Assert-Equal 5 $v.NShown 'NShown'
+    Assert-Equal 'solo' $v.Rows[7].Item.Name 'item'
+}
+
+Add-Test 'Get-ViewRows ShowAll includes inactive, Group off has no group rows' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $true $true 'name' $false
+    Assert-Equal '@G:blog,id4,id5,@G:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'all'
+    $v = Get-ViewRows (New-ViewSnapshot) '' $true $false 'name' $false
+    Assert-Equal 'id4,id5,id3,id2,id1,id6' (Get-Keys $v) 'flat'
+    Assert-Equal 6 $v.NShown 'NShown'
+}
+
+Add-Test 'Get-ViewRows sorts by cpu, reverse and ties by name' {
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $false 'cpu' $false
+    Assert-Equal 'id1,id2,id6,id4,id3' (Get-Keys $v) 'cpu desc'
+    $v = Get-ViewRows (New-ViewSnapshot) '' $false $false 'cpu' $true
+    Assert-Equal 'id3,id4,id6,id2,id1' (Get-Keys $v) 'cpu asc'
+    $snap = @((New-Row 'b' 'x2' 'running' '-' 'p'), (New-Row 'A' 'x1' 'running' '0%' 'p'), (New-Row 'c' 'x3' 'running' '5%' 'p'))
+    $v = Get-ViewRows $snap '' $false $false 'cpu' $false
+    Assert-Equal 'x3,x1,x2' (Get-Keys $v) 'ties by name, case-insensitive'
+    $v = Get-ViewRows $snap '' $false $false 'cpu' $true
+    Assert-Equal 'x1,x2,x3' (Get-Keys $v) 'reverse ties by name'
+}
+
+Add-Test 'Get-ViewRows sorts by mem and by name reversed' {
+    $snap = @((New-Row 'a' 'x1' 'running' '-' 'p' '1%'), (New-Row 'b' 'x2' 'running' '-' 'p' '9%'))
+    $v = Get-ViewRows $snap '' $false $false 'mem' $false
+    Assert-Equal 'x2,x1' (Get-Keys $v) 'mem desc'
+    $v = Get-ViewRows $snap '' $false $false 'name' $true
+    Assert-Equal 'x2,x1' (Get-Keys $v) 'name desc'
+}
+
+Add-Test 'Get-ViewRows filter matches name or project, ignoring case' {
+    $v = Get-ViewRows (New-ViewSnapshot) 'SHO' $false $true 'name' $false
+    Assert-Equal '@G:shop,id3,id2,id1' (Get-Keys $v) 'keys'
+    Assert-Equal 3 $v.NShown 'NShown'
+    Assert-Equal 6 $v.NTotal 'NTotal'
+    Assert-Equal 3 $v.Rows[0].Total 'group total ignores filter'
+    $v = Get-ViewRows (New-ViewSnapshot) 'SOL' $false $true 'name' $false
+    Assert-Equal '@G:-,id6' (Get-Keys $v) 'name match'
+}
+
+Add-Test 'Get-ViewRows totals cover the whole snapshot' {
+    $v = Get-ViewRows (New-ViewSnapshot) 'SHO' $false $true 'name' $false
+    Assert-True ([Math]::Abs($v.TotalCpu - 18.5) -lt 0.0001) "TotalCpu $($v.TotalCpu)"
+    Assert-True ($v.TotalCpu -is [double]) 'TotalCpu is double'
+}
+
+Add-Test 'Get-ViewRows widths are clamped, group adds 2 to the name' {
+    $snap = @((New-Row 'abcdefghijkl' 'x1' 'running' '-' 'p'))
+    Assert-Equal 12 (Get-ViewRows $snap '' $false $false 'name' $false).NameWidth 'min'
+    Assert-Equal 14 (Get-ViewRows $snap '' $false $true 'name' $false).NameWidth 'group +2'
+    $long = New-Row ('n' * 60) 'x2' 'running' '-' 'p'
+    $long.Ports = 'p' * 60; $long.Image = 'i' * 60
+    $v = Get-ViewRows @($long) '' $false $true 'name' $false
+    Assert-Equal 40 $v.NameWidth 'name max'
+    Assert-Equal 36 $v.PortsWidth 'ports max'
+    Assert-Equal 28 $v.ImageWidth 'image max'
+    $v = Get-ViewRows @() '' $false $true 'name' $false
+    Assert-Equal 0 @($v.Rows).Count 'empty'
+    Assert-Equal 5 $v.PortsWidth 'ports min'
+    Assert-Equal 5 $v.ImageWidth 'image min'
+}
+
+Add-Test 'Get-ViewRows hides a project with no active container' {
+    $snap = @((New-Row 'a' 'x1' 'exited' '-' 'dead'), (New-Row 'b' 'x2' 'running' '-' 'live'))
+    Assert-Equal '@G:live,x2' (Get-Keys (Get-ViewRows $snap '' $false $true 'name' $false)) 'hidden'
+}
+
+Add-Test 'Get-ViewRows ordering ignores the culture' {
+    $old = [Threading.Thread]::CurrentThread.CurrentCulture
+    try {
+        [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::GetCultureInfo('it-IT')
+        $snap = @((New-Row 'b-x' 'x1' 'running' '-' 'p'), (New-Row 'ba' 'x2' 'running' '-' 'p'), (New-Row 'B' 'x3' 'running' '-' 'p'))
+        Assert-Equal 'x3,x1,x2' (Get-Keys (Get-ViewRows $snap '' $false $false 'name' $false)) 'ordinal'
+    }
+    finally { [Threading.Thread]::CurrentThread.CurrentCulture = $old }
+}
+
+Add-Test 'Select-ViewRow follows the key or clamps' {
+    $r = Select-ViewRow @('a', 'b', 'c') 'c' 0
+    Assert-Equal 2 $r.Selected 'followed'
+    Assert-Equal 'c' $r.CurKey 'key kept'
+    $r = Select-ViewRow @('a', 'b') 'gone' 5
+    Assert-Equal 1 $r.Selected 'clamped'
+    Assert-Equal 'b' $r.CurKey 'key updated'
+    $r = Select-ViewRow @('a', 'b') '' -3
+    Assert-Equal 0 $r.Selected 'negative'
+    $r = Select-ViewRow @() 'x' 4
+    Assert-Equal 0 $r.Selected 'empty'
+    Assert-Equal '' $r.CurKey 'empty key'
+}
+
+Add-Test 'Get-GroupIds uses the full snapshot' {
+    $s = New-ViewSnapshot
+    Assert-Equal 'id4' ((Get-GroupIds $s 'blog' 'active') -join ',') 'active'
+    Assert-Equal 'id5' ((Get-GroupIds $s 'blog' 'inactive') -join ',') 'inactive'
+    Assert-Equal 'id4,id5' ((Get-GroupIds $s 'blog' 'all') -join ',') 'all'
+    Assert-Equal 0 @(Get-GroupIds $s 'nope' 'all').Count 'none'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.
