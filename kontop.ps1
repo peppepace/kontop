@@ -220,6 +220,7 @@ function Invoke-Engine([string]$Engine, [string[]]$Arguments) {
     # Windows PowerShell 5.1 turns stderr lines into ErrorRecords: with the caller's
     # 'Stop' preference the first one would abort the call.
     $ErrorActionPreference = 'Continue'
+    # a stale value must not be read if the call fails to set one; the global is the refresher's own in its runspace
     $global:LASTEXITCODE = 0
     $items = @(& $Engine @Arguments 2>&1)
     $code = $LASTEXITCODE
@@ -245,6 +246,7 @@ function Get-OrDash([string]$Text) {
 }
 
 # Joins the 'ps' lines with the latest 'stats' lines by container ID: one row per container.
+# Emits the rows as a pipeline stream: callers wrap the call in @() to get an array.
 function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
     $tab = [char]9
     # first line wins, like the first match in the bash version

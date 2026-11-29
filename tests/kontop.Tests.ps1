@@ -399,6 +399,74 @@ Add-Test 'Update-Snapshot switches the PID field name' {
     Assert-Equal 'PIDs' $shared.PidsField 'PidsField kept'
 }
 
+Add-Test 'Update-Snapshot remembers the fallbacks in the next round' {
+    $log = New-Object System.Collections.Generic.List[string]
+    $invoker = {
+        param([string[]]$Arguments)
+        $a = $Arguments -join ' '
+        $log.Add($Arguments[0] + $(if ($a.Contains('com.docker.compose.project')) { '+label' } else { '' }) + $(if ($a -cmatch '\.PIDS\}') { '+PIDS' } else { '' }))
+        $t = [string][char]9
+        if ($a.Contains('com.docker.compose.project') -or $a -cmatch '\.PIDS\}') {
+            return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('rejected'); Out = [string[]]@() }
+        }
+        if ($Arguments[0] -eq 'ps') {
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:') -join $t) }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
+    }.GetNewClosure()
+    $shared = @{}
+    Update-Snapshot 'docker' $shared $invoker $true
+    Assert-Equal 4 $log.Count 'calls in round 1 (ps+label, ps, stats+PIDS, stats)'
+    $log.Clear()
+    Update-Snapshot 'docker' $shared $invoker $true
+    Assert-Equal 'ps,stats' ($log -join ',') 'round 2 calls'
+    Assert-Equal 1 @($shared.Snapshot).Count 'rows'
+}
+
+Add-Test 'Update-Snapshot: failed stats empties the metrics and leaves error and PID field alone' {
+    $mode = @{ StatsOk = $true }
+    $invoker = {
+        param([string[]]$Arguments)
+        $t = [string][char]9
+        if ($Arguments[0] -eq 'ps') {
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:', 'L:p') -join $t) }
+        }
+        if (-not $mode.StatsOk) {
+            return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('stats broke'); Out = [string[]]@() }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
+    }.GetNewClosure()
+    $shared = @{}
+    Update-Snapshot 'docker' $shared $invoker $true
+    Assert-Equal 1 @($shared.StatsLines).Count 'stats lines after good round'
+    $mode.StatsOk = $false
+    Update-Snapshot 'docker' $shared $invoker $true
+    Assert-Equal 0 @($shared.StatsLines).Count 'stats lines emptied'
+    Assert-Equal '' $shared.Error 'error untouched'
+    Assert-Equal 'PIDS' $shared.PidsField 'PidsField restored'
+    Assert-Equal '-' @($shared.Snapshot)[0].Cpu 'metrics gone'
+    Assert-Equal 2 $shared.Version 'version'
+}
+
+Add-Test 'Update-Snapshot: a good round after a failed ps clears the error' {
+    $mode = @{ Ok = $false }
+    $invoker = {
+        param([string[]]$Arguments)
+        if (-not $mode.Ok) {
+            return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('daemon down'); Out = [string[]]@() }
+        }
+        $t = [string][char]9
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:', 'L:p') -join $t) }
+    }.GetNewClosure()
+    $shared = @{}
+    Update-Snapshot 'docker' $shared $invoker $false
+    Assert-True ($shared.Error.Contains('daemon down')) 'error set by the failed round'
+    $mode.Ok = $true
+    Update-Snapshot 'docker' $shared $invoker $false
+    Assert-Equal '' $shared.Error 'error cleared'
+    Assert-Equal 1 @($shared.Snapshot).Count 'rows'
+}
+
 Add-Test 'Update-Snapshot reports an exception and keeps the previous snapshot' {
     $invoker = { param([string[]]$Arguments) throw "engine gone$([char]0xE8)" }
     $old = @([pscustomobject]@{ Name = 'old' })
