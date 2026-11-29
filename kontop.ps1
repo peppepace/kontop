@@ -348,6 +348,102 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
     }
 }
 
+# ---------------- REFRESHER ----------------
+# The refresher runs in its own runspace and talks to the UI only through a
+# synchronized hashtable ('Shared') and an event ('Wake', instead of SIGUSR1).
+
+# Body of the refresher runspace. Like bash, it starts with a snapshot without
+# stats, so the list shows up at once and the metrics shortly after; a wake asks
+# for that again right away (e.g. after an action), with the previous metrics.
+function Invoke-RefresherLoop([string]$Engine, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake) {
+    $ErrorActionPreference = 'Stop'
+    # created here, not passed in: a scriptblock stays bound to the runspace that created it
+    $invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments }
+    $force = $true
+    while (-not $Shared.Stop) {
+        try {
+            if ($force) {
+                $force = $false
+                Update-Snapshot $Engine $Shared $invoker $false
+            }
+            if (-not $Shared.Stop) { Update-Snapshot $Engine $Shared $invoker $true }
+        }
+        catch {
+            # nobody would see the runspace die: the failure goes to the status line and the loop goes on
+            $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
+        }
+        $woken = $Wake.WaitOne(1000)
+        if ($woken -and -not $Shared.Stop) { $force = $true }
+    }
+}
+
+# The functions the refresher runspace needs: the loop and everything it calls.
+$script:RefresherFunctions = @(
+    'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
+    'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
+    'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
+    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii'
+)
+
+# The runspace gets the function definitions as text, so no script file is
+# loaded there (and the execution policy does not apply).
+function Start-Refresher([string]$Engine) {
+    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($name in $script:RefresherFunctions) {
+        $cmd = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) { throw "Error: refresher function not found: $name" }
+        $iss.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList $name, $cmd.Definition))
+    }
+    $pidsField = 'PIDS'
+    if ($Engine -like '*docker*') { $pidsField = 'PIDs' }
+    $shared = [hashtable]::Synchronized(@{
+            Snapshot   = @()
+            Error      = ''
+            Stop       = $false
+            PsLabel    = $true
+            PidsField  = $pidsField
+            StatsLines = @()
+            Version    = 0
+        })
+    $wake = New-Object Threading.AutoResetEvent -ArgumentList $false
+    $runspace = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+    $runspace.Open()
+    $ps = [PowerShell]::Create()
+    $ps.Runspace = $runspace
+    [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('Shared', $shared).AddParameter('Wake', $wake)
+    $handle = $ps.BeginInvoke()
+    return @{
+        Shared     = $shared
+        Wake       = $wake
+        PowerShell = $ps
+        Runspace   = $runspace
+        Handle     = $handle
+        Disposed   = $false
+    }
+}
+
+function Request-Refresh([hashtable]$Refresher) {
+    if ($null -eq $Refresher -or $Refresher.Disposed) { return }
+    [void]$Refresher.Wake.Set()
+}
+
+# Called on every exit path, also after a failure: it must never throw.
+function Stop-Refresher([hashtable]$Refresher) {
+    if ($null -eq $Refresher -or $Refresher.Disposed) { return }
+    $Refresher.Disposed = $true
+    try {
+        $Refresher.Shared.Stop = $true
+        [void]$Refresher.Wake.Set()
+        # a round in progress (an engine call) is left to finish, up to 3 s
+        if ($Refresher.Handle.AsyncWaitHandle.WaitOne(3000)) { [void]$Refresher.PowerShell.EndInvoke($Refresher.Handle) }
+        else { $Refresher.PowerShell.Stop() }
+    }
+    catch { }
+    try { $Refresher.PowerShell.Dispose() } catch { }
+    try { $Refresher.Runspace.Dispose() } catch { }
+    try { $Refresher.Wake.Dispose() } catch { }
+}
+
 # ---------------- VIEW MODEL ----------------
 
 # Ordinal and case-insensitive: the order must not change with the culture.

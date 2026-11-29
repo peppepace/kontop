@@ -834,6 +834,135 @@ Add-Test 'Test-EngineReady is empty on success and reports the last ASCII line o
     Assert-Equal "Error: 'docker ps' is not responding: " (Test-EngineReady 'docker' $silent) 'no stderr'
 }
 
+# ---------------- REFRESHER ----------------
+
+# Polls Condition every 10 ms until it holds or TimeoutMs elapses; returns whether it held.
+function Wait-Until([scriptblock]$Condition, [int]$TimeoutMs) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($sw.ElapsedMilliseconds -lt $TimeoutMs) {
+        if (& $Condition) { return $true }
+        Start-Sleep -Milliseconds 10
+    }
+    return [bool](& $Condition)
+}
+
+function Test-DockerAvailable {
+    try { return ((Invoke-Engine 'docker' @('ps', '-q')).ExitCode -eq 0) }
+    catch { return $false }
+}
+
+# Names of the functions defined in kontop.ps1 that the body of Name calls, directly or not.
+function Get-CalleeClosure([string]$Name) {
+    $tokens = $null
+    $errors = $null
+    $file = [Management.Automation.Language.Parser]::ParseFile($script:KontopPath, [ref]$tokens, [ref]$errors)
+    $defs = @{}
+    foreach ($f in $file.FindAll({ param($a) $a -is [Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+        $defs[$f.Name] = $f
+    }
+    $seen = New-Object System.Collections.Generic.List[string]
+    $todo = New-Object System.Collections.Generic.Queue[string]
+    $todo.Enqueue($Name)
+    while ($todo.Count -gt 0) {
+        $n = $todo.Dequeue()
+        if ($seen.Contains($n)) { continue }
+        $seen.Add($n)
+        foreach ($c in $defs[$n].FindAll({ param($a) $a -is [Management.Automation.Language.CommandAst] }, $true)) {
+            $callee = $c.GetCommandName()
+            if ($callee -and $defs.ContainsKey($callee)) { $todo.Enqueue($callee) }
+        }
+    }
+    return $seen.ToArray()
+}
+
+Add-Test 'Refresher functions are exactly the loop and its callees' {
+    $expected = @(Get-CalleeClosure 'Invoke-RefresherLoop' | Sort-Object) -join ','
+    $actual = @($script:RefresherFunctions | Sort-Object) -join ','
+    Assert-Equal $expected $actual 'function list'
+}
+
+Add-Test 'Start-Refresher fails fast when a refresher function is missing' {
+    $saved = $script:RefresherFunctions
+    $msg = ''
+    try {
+        $script:RefresherFunctions = @($saved) + @('Get-KontopNoSuchFunction')
+        $r = Start-Refresher 'kontop-no-such-engine'
+        Stop-Refresher $r
+    }
+    catch { $msg = $_.Exception.Message }
+    finally { $script:RefresherFunctions = $saved }
+    Assert-Equal 'Error: refresher function not found: Get-KontopNoSuchFunction' $msg 'message'
+}
+
+Add-Test 'Refresher surfaces an engine failure without publishing' {
+    $r = $null
+    try {
+        $r = Start-Refresher 'kontop-no-such-engine'
+        Assert-Equal 'PIDS' $r.Shared.PidsField 'PID field of a non-docker engine'
+        Assert-True (Wait-Until { $r.Shared.Error -ne '' } 5000) 'error within 5 s'
+        Assert-True ($r.Shared.Error -cmatch '^[\x20-\x7E]+$') 'error is printable ASCII'
+        # an exception keeps the previous snapshot: nothing is published
+        Assert-Equal 0 $r.Shared.Version 'version'
+    }
+    finally { Stop-Refresher $r }
+}
+
+Add-Test 'Refresher publishes the docker containers' {
+    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Refresher publishes the docker containers'; return }
+    $r = $null
+    try {
+        $r = Start-Refresher 'docker'
+        Assert-Equal 'PIDs' $r.Shared.PidsField 'PID field of docker'
+        Assert-True (Wait-Until { $r.Shared.Version -ge 1 } 5000) 'version within 5 s'
+        Assert-Equal '' $r.Shared.Error 'error'
+        Assert-True ($r.Shared.Snapshot -is [object[]]) 'snapshot is an array'
+    }
+    finally { Stop-Refresher $r }
+}
+
+Add-Test 'Request-Refresh wakes the refresher for a snapshot and a stats round' {
+    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Request-Refresh wakes the refresher for a snapshot and a stats round'; return }
+    $r = $null
+    try {
+        $r = Start-Refresher 'docker'
+        Assert-True (Wait-Until { $r.Shared.Version -ge 2 } 5000) 'first rounds within 5 s'
+        # right after a publish the refresher waits 1 s: catch that moment
+        $v = $r.Shared.Version
+        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 3000) 'next round'
+        $v = $r.Shared.Version
+        Request-Refresh $r
+        # without the wake nothing is published for about 1 s; with it, the forced snapshot and a stats round
+        Assert-True (Wait-Until { $r.Shared.Version -ge $v + 2 } 700) "two rounds after the wake (version $v -> $($r.Shared.Version))"
+        $v = $r.Shared.Version
+        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 1500) 'still cycling after the wake'
+    }
+    finally { Stop-Refresher $r }
+}
+
+Add-Test 'Stop-Refresher ends the runspace promptly and twice is a no-op' {
+    if (-not (Test-DockerAvailable)) { Write-Output 'SKIP Stop-Refresher ends the runspace promptly and twice is a no-op'; return }
+    $r = Start-Refresher 'docker'
+    try {
+        Assert-True (Wait-Until { $r.Shared.Version -ge 1 } 5000) 'version within 5 s'
+        # right after a publish the refresher is in its 1 s wait: the event must cut it short
+        $v = $r.Shared.Version
+        Assert-True (Wait-Until { $r.Shared.Version -gt $v } 3000) 'next round'
+    }
+    finally {
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        Stop-Refresher $r
+        $elapsed = $sw.ElapsedMilliseconds
+    }
+    Stop-Refresher $r
+    Stop-Refresher $null
+    Assert-True ($r.PowerShell.InvocationStateInfo.State -ne 'Running') "state $($r.PowerShell.InvocationStateInfo.State)"
+    Assert-True $r.Shared.Stop 'stop flag'
+    Assert-True ($elapsed -lt 500) "stop took $elapsed ms"
+    $v = $r.Shared.Version
+    Start-Sleep -Milliseconds 1300
+    Assert-Equal $v $r.Shared.Version 'no round after stop'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.
