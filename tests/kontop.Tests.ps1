@@ -120,6 +120,10 @@ Add-Test 'Format-Uptime' {
     Assert-Equal '2mo' (Format-Uptime 'Up 2 months') 'months'
     Assert-Equal '-' (Format-Uptime 'Exited (0) 2 hours ago') 'exited'
     Assert-Equal '-' (Format-Uptime '') 'empty'
+    Assert-Equal '5foo' (Format-Uptime 'Up 5 foo') 'unknown unit'
+    Assert-Equal '2w' (Format-Uptime 'Up 2 weeks') 'weeks'
+    Assert-Equal '1y' (Format-Uptime 'Up 1 year') 'year'
+    Assert-Equal '30s' (Format-Uptime 'Up 30 seconds') 'seconds'
 }
 
 Add-Test 'Format-Image' {
@@ -140,6 +144,11 @@ Add-Test 'Format-Ports' {
 
 Add-Test 'Remove-ControlChar' {
     Assert-Equal 'a[2Jbc' (Remove-ControlChar "a$([char]27)[2Jb$([char]0x9B)c") 'ESC and C1'
+    Assert-Equal "a`tb`nc" (Remove-ControlChar "a`tb`nc") 'tab and newline kept'
+    foreach ($cp in @(0x0B, 0x1F, 0x7F, 0x80)) {
+        Assert-Equal 'ab' (Remove-ControlChar ('a' + [char]$cp + 'b')) ('removed U+{0:X4}' -f $cp)
+    }
+    Assert-Equal ('a' + [char]0xA0) (Remove-ControlChar ('a' + [char]0xA0)) 'U+00A0 kept'
 }
 
 Add-Test 'ConvertTo-SafeProject' {
@@ -150,6 +159,67 @@ Add-Test 'ConvertTo-SafeProject' {
 
 Add-Test 'ConvertTo-PrintableAscii' {
     Assert-Equal 'Error: no such container: x[31m' (ConvertTo-PrintableAscii "Error: no such container: x$([char]27)[31m") 'escape'
+    Assert-Equal 'ab' (ConvertTo-PrintableAscii "a`nb") 'newline dropped'
+}
+
+# ---------------- LOG FILTER ----------------
+
+# Makes ESC and other invisible characters readable in failure messages.
+function Show-Escaped([string]$Text) {
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($c in $Text.ToCharArray()) {
+        $n = [int]$c
+        if ($n -eq 27) { [void]$sb.Append('<ESC>') }
+        elseif ($n -lt 32 -or $n -ge 127) { [void]$sb.Append(('<U+{0:X4}>' -f $n)) }
+        else { [void]$sb.Append($c) }
+    }
+    return $sb.ToString()
+}
+
+function Assert-Filtered([string]$Expected, [string]$Line, [string]$What) {
+    $actual = Protect-LogLine $Line
+    if ($Expected -cne $actual) {
+        throw ('{0} : input <{1}> expected <{2}> but got <{3}>' -f $What, (Show-Escaped $Line), (Show-Escaped $Expected), (Show-Escaped $actual))
+    }
+}
+
+Add-Test 'Protect-LogLine keeps colours' {
+    $e = [char]27
+    Assert-Filtered "$e[31mred$e[0m" "$e[31mred$e[0m" 'colour'
+    Assert-Filtered "$e[1;38;5;196mx$e[m" "$e[1;38;5;196mx$e[m" 'multi-parameter and bare reset'
+}
+
+Add-Test 'Protect-LogLine removes non-colour escapes' {
+    $e = [char]27
+    Assert-Filtered 'a]0;HACKEDb' "a$e]0;HACKED$([char]7)b" 'OSC title'
+    Assert-Filtered '[2J[Hx' "$e[2J$e[Hx" 'CSI clear'
+    Assert-Filtered '[?1049lx' "$e[?1049lx" 'CSI private mode'
+}
+
+Add-Test 'Protect-LogLine removes C1 controls' {
+    Assert-Filtered 'a31mb' "a$([char]0x9B)31mb" 'C1 CSI'
+}
+
+Add-Test 'Protect-LogLine control characters' {
+    Assert-Filtered "a`tb" "a`r`tb$([char]7)" 'CR and BEL removed, TAB kept'
+    Assert-Filtered ('a' + [char]0xA0 + 'b') ('a' + [char]0xA0 + 'b') 'U+00A0 kept'
+}
+
+Add-Test 'Protect-LogLine does not recompose sequences' {
+    $e = [char]27
+    Assert-Filtered "$e[31m" "$e$e[31m" 'lone ESC before a colour'
+    Assert-Filtered '[31m' "[${e}31m" 'ESC inside a would-be sequence'
+}
+
+Add-Test 'Protect-LogLine is linear' {
+    $e = [char]27
+    $line = "$e$e[" * 66666
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $out = Protect-LogLine $line
+    $sw.Stop()
+    Write-Output ('  (200000 chars filtered in {0} ms)' -f $sw.ElapsedMilliseconds)
+    Assert-True ($sw.ElapsedMilliseconds -lt 2000) "took $($sw.ElapsedMilliseconds) ms"
+    Assert-Equal 66666 $out.Length 'output length'
 }
 
 # ---------------- RUNNER ----------------

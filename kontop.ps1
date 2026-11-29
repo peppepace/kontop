@@ -86,7 +86,7 @@ function Format-Uptime([string]$Status) {
     }
     $n = $s
     $u = $s
-    $space = $s.IndexOf(' ')
+    $space = $s.IndexOf(' ', [StringComparison]::Ordinal)
     if ($space -ge 0) {
         $n = $s.Substring(0, $space)
         $u = $s.Substring($space + 1)
@@ -128,6 +128,7 @@ function Format-Image([string]$Image) {
 # port differs; "/proto" only if not tcp; no duplicates (IPv4 and IPv6).
 function Format-Ports([string]$Ports) {
     if ($Ports -eq '') { return '-' }
+    # built locally: this runs in the refresher runspace, which has no script-scope $Sym
     $arrow = [string][char]0x2192
     $out = New-Object System.Collections.Generic.List[string]
     foreach ($raw in $Ports.Split(',')) {
@@ -179,6 +180,14 @@ function ConvertTo-SafeProject([string]$Label) {
 # Keeps only U+0020-U+007E (for text such as engine error messages).
 function ConvertTo-PrintableAscii([string]$Text) {
     return $Text -replace '[^\x20-\x7E]', ''
+}
+
+# Filter for log lines shown live. Only colours (ESC[...m) are kept; every other
+# ESC, the C0 controls (tab kept), DEL and the C1 controls are removed (CWE-150).
+# One pass, no replacement text: a removal can never compose a new sequence, and
+# the time stays linear on a crafted line (CWE-407). Must not read $script: variables.
+function Protect-LogLine([string]$Line) {
+    return [regex]::Replace($Line, '(\x1B\[[0-9;]*m)|[\x00-\x08\x0B-\x1F\x7F-\x9F]', '$1')
 }
 
 function Start-Kontop {
