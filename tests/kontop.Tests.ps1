@@ -323,13 +323,13 @@ Add-Test 'Update-Snapshot publishes snapshot, version and clears error' {
         return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
     }
     $shared = @{ Error = 'old' }
-    Update-Snapshot $shared $invoker $true
+    Update-Snapshot 'docker' $shared $invoker $true
     Assert-Equal 1 $shared.Version 'version after first round'
     Assert-Equal '' $shared.Error 'error cleared'
     Assert-Equal 1 @($shared.Snapshot).Count 'rows'
     Assert-Equal '1.0%' @($shared.Snapshot)[0].Cpu 'cpu'
     Assert-Equal 1 @($shared.StatsLines).Count 'stats lines kept'
-    Update-Snapshot $shared $invoker $false
+    Update-Snapshot 'docker' $shared $invoker $false
     Assert-Equal 2 $shared.Version 'version after second round'
     Assert-Equal '1.0%' @($shared.Snapshot)[0].Cpu 'cpu from the last stats'
 }
@@ -345,7 +345,7 @@ Add-Test 'Update-Snapshot falls back to the ps format without label' {
         return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', 'web', 'running', 'S:Up 1 minute', 'img', 'P:') -join $t) }
     }
     $shared = @{}
-    Update-Snapshot $shared $invoker $false
+    Update-Snapshot 'docker' $shared $invoker $false
     Assert-Equal $false $shared.PsLabel 'PsLabel'
     Assert-Equal 1 @($shared.Snapshot).Count 'rows'
     Assert-Equal '-' @($shared.Snapshot)[0].Project 'project'
@@ -357,9 +357,26 @@ Add-Test 'Update-Snapshot keeps the label when ps fails either way' {
         return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('daemon down'); Out = [string[]]@() }
     }
     $shared = @{}
-    Update-Snapshot $shared $invoker $false
+    Update-Snapshot 'docker' $shared $invoker $false
     Assert-Equal $true $shared.PsLabel 'PsLabel restored'
     Assert-Equal 0 @($shared.Snapshot).Count 'rows'
+}
+
+Add-Test 'Update-Snapshot reports a failed ps and still publishes' {
+    $invoker = {
+        param([string[]]$Arguments)
+        return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('first', 'Cannot connect to the Docker daemon'); Out = [string[]]@() }
+    }
+    $shared = @{ Snapshot = @([pscustomobject]@{ Name = 'old' }); Version = 2 }
+    Update-Snapshot 'docker' $shared $invoker $false
+    Assert-Equal 0 @($shared.Snapshot).Count 'snapshot empty'
+    Assert-True ($shared.Error.Contains('ps failed')) 'error says ps failed'
+    Assert-True ($shared.Error.Contains('Cannot connect')) 'error has the engine message'
+    Assert-True ($shared.Error.StartsWith('docker ')) 'error names the engine'
+    Assert-Equal 3 $shared.Version 'version incremented'
+    $noErr = { param([string[]]$Arguments) return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@(); Out = [string[]]@() } }
+    Update-Snapshot 'docker' $shared $noErr $false
+    Assert-Equal 'docker ps failed: unknown error' $shared.Error 'empty Err'
 }
 
 Add-Test 'Update-Snapshot switches the PID field name' {
@@ -375,10 +392,10 @@ Add-Test 'Update-Snapshot switches the PID field name' {
         return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(('a1', '1.0%', '2.0%', '1MiB / 2MiB', '3', '0B / 0B', '0B / 0B') -join $t) }
     }
     $shared = @{}
-    Update-Snapshot $shared $invoker $true
+    Update-Snapshot 'docker' $shared $invoker $true
     Assert-Equal 'PIDs' $shared.PidsField 'PidsField'
     Assert-Equal '3' @($shared.Snapshot)[0].Pids 'pids'
-    Update-Snapshot $shared $invoker $true
+    Update-Snapshot 'docker' $shared $invoker $true
     Assert-Equal 'PIDs' $shared.PidsField 'PidsField kept'
 }
 
@@ -386,7 +403,7 @@ Add-Test 'Update-Snapshot reports an exception and keeps the previous snapshot' 
     $invoker = { param([string[]]$Arguments) throw "engine gone$([char]0xE8)" }
     $old = @([pscustomobject]@{ Name = 'old' })
     $shared = @{ Snapshot = $old; Version = 4; Error = '' }
-    Update-Snapshot $shared $invoker $true
+    Update-Snapshot 'docker' $shared $invoker $true
     Assert-True ($shared.Error.Length -gt 0) 'error set'
     Assert-True ($shared.Error -cmatch '^[\x20-\x7E]+$') 'error is printable ASCII'
     Assert-True ([object]::ReferenceEquals($old, $shared.Snapshot)) 'snapshot untouched'

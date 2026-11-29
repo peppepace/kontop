@@ -297,7 +297,7 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
 # One round of the refresher. The format fallbacks (no label, other PID field name)
 # are remembered in $Shared for the following rounds. The snapshot is assigned
 # once, so the UI never sees a half-built one.
-function Update-Snapshot([hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithStats) {
+function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithStats) {
     try {
         if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
         if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
@@ -313,7 +313,15 @@ function Update-Snapshot([hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithS
             if ($r.ExitCode -ne 0) { $Shared.PsLabel = $true }
         }
         $psLines = @()
+        $psError = ''
         if ($r.ExitCode -eq 0) { $psLines = @($r.Out) }
+        else {
+            # like bash the snapshot is published empty, but the failure stays visible
+            $detail = 'unknown error'
+            $errLines = @($r.Err)
+            if ($errLines.Count -gt 0) { $detail = ConvertTo-PrintableAscii $errLines[$errLines.Count - 1] }
+            $psError = "$Engine ps failed: $detail"
+        }
 
         if ($WithStats) {
             $statsArgs = [string[]]@('stats', '--no-stream', '--format', (Get-StatsFormat $Shared.PidsField))
@@ -331,7 +339,7 @@ function Update-Snapshot([hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithS
 
         $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines))
         $Shared.Version = 1 + [int]$Shared.Version
-        $Shared.Error = ''
+        $Shared.Error = $psError
     }
     catch {
         $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
