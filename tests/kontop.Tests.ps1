@@ -1254,6 +1254,184 @@ Add-Test 'Get-SelfName strips path and extension and keeps safe characters' {
     Assert-Equal 'my-top' (Get-SelfName './my !-top.ps1') 'unsafe characters'
 }
 
+function New-TestKey([string]$Char, [ConsoleKey]$Key = [ConsoleKey]::NoName) {
+    return New-Object ConsoleKeyInfo ([char]$Char[0]), $Key, $false, $false, $false
+}
+
+function New-ViewerState {
+    return @{ Top = 0; Match = -1; Search = ''; Editing = $false; Edit = ''; Note = '' }
+}
+
+Add-Test 'Find-ViewerMatch searches forward and backward, case-insensitive, with wrap' {
+    $lines = [string[]]@('alpha', 'Beta', 'gamma', 'beta2')
+    Assert-Equal 1 (Find-ViewerMatch $lines 'beta' 0 1) 'forward from 0'
+    Assert-Equal 3 (Find-ViewerMatch $lines 'beta' 1 1) 'forward from 1 skips the current line'
+    Assert-Equal 1 (Find-ViewerMatch $lines 'beta' 3 1) 'forward from 3 wraps'
+    Assert-Equal 3 (Find-ViewerMatch $lines 'beta' 1 -1) 'backward from 1 wraps'
+    Assert-Equal 1 (Find-ViewerMatch $lines 'beta' 3 -1) 'backward from 3'
+    Assert-Equal 0 (Find-ViewerMatch $lines 'alpha' -1 1) 'forward from -1 includes line 0'
+    Assert-Equal -1 (Find-ViewerMatch $lines 'zzz' 0 1) 'absent'
+    Assert-Equal -1 (Find-ViewerMatch $lines '' 0 1) 'empty text'
+    Assert-Equal -1 (Find-ViewerMatch ([string[]]@()) 'a' 0 1) 'no lines'
+}
+
+Add-Test 'Find-ViewerMatch ignores colour sequences' {
+    $e = [string][char]27
+    $lines = [string[]]@("al${e}[31mpha${e}[0m", 'x')
+    Assert-Equal 0 (Find-ViewerMatch $lines 'alpha' -1 1) 'text split by a colour'
+    Assert-Equal -1 (Find-ViewerMatch $lines '31m' -1 1) 'sequence is not text'
+}
+
+Add-Test 'Get-VisiblePrefix cuts to visible characters and keeps sequences whole' {
+    $e = [string][char]27
+    Assert-Equal 'abc' (Get-VisiblePrefix 'abcdef' 3) 'plain'
+    Assert-Equal 'abc' (Get-VisiblePrefix 'abc' 10) 'short line untouched'
+    Assert-Equal '' (Get-VisiblePrefix 'abc' 0) 'zero width'
+    $line = "${e}[31mred${e}[0m plain ${e}[1;32mgreen${e}[0m"
+    $cut = Get-VisiblePrefix $line 5
+    Assert-Equal "${e}[31mred${e}[0m p${e}[0m" $cut 'cut after 5 visible characters, reset appended'
+    $visible = [regex]::Replace($cut, '\x1B\[[0-9;]*m', '')
+    Assert-Equal 5 $visible.Length 'visible length'
+    # the cut falls right after a sequence start: the sequence is whole or absent, never partial
+    $cut2 = Get-VisiblePrefix "ab${e}[1;32mcd" 2
+    Assert-False ($cut2 -match "${e}(?!\[[0-9;]*m)") 'no partial sequence'
+    Assert-True ($cut2.EndsWith("${e}[0m")) 'reset appended when the line had colours'
+    Assert-Equal 'abc' (Get-VisiblePrefix 'abc' 3) 'no colour, no reset'
+    Assert-Equal "${e}[31mabc${e}[0m" (Get-VisiblePrefix "${e}[31mabc" 10) 'uncut coloured line still reset'
+}
+
+Add-Test 'Get-VisiblePrefix does not split a surrogate pair' {
+    $pair = [string][char]0xD83D + [string][char]0xDE00
+    Assert-Equal "a$pair" (Get-VisiblePrefix "a${pair}b" 2) 'pair counts as one character'
+}
+
+Add-Test 'Invoke-ViewerKey moves by line, page, start and end and clamps' {
+    $lines = [string[]](1..50 | ForEach-Object { "line $_" })
+    $v = New-ViewerState
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'j') 10)
+    Assert-Equal 1 $v.Top 'j'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'k') 10)
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'k') 10)
+    Assert-Equal 0 $v.Top 'clamped at the start'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ' ') 10)
+    Assert-Equal 10 $v.Top 'space pages down'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]0) ([ConsoleKey]::PageUp)) 10)
+    Assert-Equal 0 $v.Top 'PgUp'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'G') 10)
+    Assert-Equal 40 $v.Top 'G puts the last line at the bottom'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'j') 10)
+    Assert-Equal 40 $v.Top 'clamped at the end'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'g') 10)
+    Assert-Equal 0 $v.Top 'g'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]0) ([ConsoleKey]::End)) 10)
+    Assert-Equal 40 $v.Top 'End'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]0) ([ConsoleKey]::Home)) 10)
+    Assert-Equal 0 $v.Top 'Home'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]0) ([ConsoleKey]::DownArrow)) 10)
+    Assert-Equal 1 $v.Top 'Down'
+}
+
+Add-Test 'Invoke-ViewerKey: q and ESC go back, ESC cancels the search prompt only' {
+    $lines = [string[]]@('a', 'b')
+    $v = New-ViewerState
+    Assert-Equal 'back' (Invoke-ViewerKey $v $lines (New-TestKey 'q') 5) 'q'
+    Assert-Equal 'back' (Invoke-ViewerKey $v $lines (New-TestKey ([string][char]27) ([ConsoleKey]::Escape)) 5) 'ESC'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey '/') 5)
+    Assert-True $v.Editing 'prompt open'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'q') 5)
+    Assert-Equal 'q' $v.Edit 'q is typed in the prompt'
+    Assert-Equal '' (Invoke-ViewerKey $v $lines (New-TestKey ([string][char]27) ([ConsoleKey]::Escape)) 5) 'ESC in the prompt stays'
+    Assert-False $v.Editing 'prompt closed'
+}
+
+Add-Test 'Invoke-ViewerKey searches, repeats with n and N, and reports not found' {
+    $lines = [string[]](1..100 | ForEach-Object { "row $_" })
+    $lines[30] = 'needle one'
+    $lines[60] = 'a NEEDLE two'
+    $v = New-ViewerState
+    [void](Invoke-ViewerKey $v $lines (New-TestKey '/') 10)
+    foreach ($c in 'need'.ToCharArray()) { [void](Invoke-ViewerKey $v $lines (New-TestKey ([string]$c)) 10) }
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]13) ([ConsoleKey]::Enter)) 10)
+    Assert-Equal 30 $v.Top 'first match at the top'
+    Assert-Equal 30 $v.Match 'match index'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'n') 10)
+    Assert-Equal 60 $v.Top 'n'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'n') 10)
+    Assert-Equal 30 $v.Top 'n wraps'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'N') 10)
+    Assert-Equal 60 $v.Top 'N wraps backwards'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey '/') 10)
+    foreach ($c in 'zzz'.ToCharArray()) { [void](Invoke-ViewerKey $v $lines (New-TestKey ([string]$c)) 10) }
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]13) ([ConsoleKey]::Enter)) 10)
+    Assert-Equal 'not found' $v.Note 'note'
+    Assert-Equal 60 $v.Top 'position unchanged'
+}
+
+Add-Test 'Invoke-ViewerKey: a match near the end stays visible and n does not stick' {
+    $lines = [string[]](1..20 | ForEach-Object { "row $_" })
+    $lines[18] = 'needle'
+    $v = New-ViewerState
+    [void](Invoke-ViewerKey $v $lines (New-TestKey '/') 10)
+    foreach ($c in 'needle'.ToCharArray()) { [void](Invoke-ViewerKey $v $lines (New-TestKey ([string]$c)) 10) }
+    [void](Invoke-ViewerKey $v $lines (New-TestKey ([string][char]13) ([ConsoleKey]::Enter)) 10)
+    Assert-Equal 10 $v.Top 'clamped to the last page'
+    Assert-Equal 18 $v.Match 'match index kept'
+    [void](Invoke-ViewerKey $v $lines (New-TestKey 'n') 10)
+    Assert-Equal 18 $v.Match 'single match found again after wrapping'
+}
+
+Add-Test 'Get-ViewerFrame shows name, position, searched text and not found; lines are cut' {
+    $e = [string][char]27
+    $lines = [string[]]@('first', ('x' * 50), "${e}[31mred${e}[0m", 'last')
+    $v = New-ViewerState
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 20 4)
+    Assert-Equal 4 $f.Count 'one entry per terminal row'
+    $plain = [regex]::Replace($f[3], '\x1B\[[0-9;]*[A-Za-z]', '')
+    Assert-True ($plain.Contains('web-1')) 'container name'
+    Assert-True ($plain.Contains('line 1/4')) 'position'
+    $body = [regex]::Replace($f[1], '\x1B\[[0-9;]*[A-Za-z]', '')
+    Assert-Equal 20 $body.Length 'long line cut to the width'
+    $v.Search = 'red'
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 40 4)
+    Assert-True ($f[3].Contains('/red')) 'searched text'
+    $v.Note = 'not found'
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 40 4)
+    Assert-True ($f[3].Contains('not found')) 'not found'
+    $v.Editing = $true
+    $v.Edit = 'ab'
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 40 4)
+    Assert-True ($f[3].Contains('/ab')) 'prompt text'
+}
+
+Add-Test 'Get-ViewerFrame with no lines shows line 0/0' {
+    $f = @(Get-ViewerFrame 'web-1' ([string[]]@()) (New-ViewerState) 30 3)
+    Assert-Equal 3 $f.Count 'rows'
+    Assert-True ($f[2].Contains('line 0/0')) 'empty position'
+}
+
+Add-Test 'Get-ViewerSource builds the engine call, filters lines, and reports failures' {
+    $e = [string][char]27
+    $script:seen = @()
+    $ok = { param([string[]]$Arguments) $script:seen = $Arguments; [pscustomobject]@{ ExitCode = 0; Out = @("o1${e}[31m", "o2${e}[2J"); Err = @('e1') } }
+    $s = Get-ViewerSource 'logs' 'abc' $ok
+    Assert-Equal 'logs --tail 1000 abc' ($script:seen -join ' ') 'logs arguments'
+    Assert-Equal '' $s.Message 'no message'
+    Assert-Equal "o1${e}[31m|o2[2J|e1" ($s.Lines -join '|') 'stdout then stderr, filtered'
+    [void](Get-ViewerSource 'inspect' 'abc' $ok)
+    Assert-Equal 'inspect abc' ($script:seen -join ' ') 'inspect arguments'
+    $fail = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @('Error: No such container: abc') } }
+    $f = Get-ViewerSource 'logs' 'abc' $fail
+    Assert-Equal 0 $f.Lines.Count 'no lines on failure'
+    Assert-Equal "logs: FAILED $([char]0x2014) Error: No such container: abc" $f.Message 'failure message'
+}
+
+Add-Test 'Get-EngineFailure reduces the last error line to printable ASCII' {
+    $r = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @('warn', "Error: gone$([char]27)[2J") }
+    Assert-Equal "logs: FAILED $([char]0x2014) Error: gone[2J" (Get-EngineFailure 'logs' $r) 'last line'
+    $r2 = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @() }
+    Assert-Equal "logs: FAILED $([char]0x2014) unknown error" (Get-EngineFailure 'logs' $r2) 'empty'
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.

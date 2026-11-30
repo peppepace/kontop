@@ -1197,11 +1197,16 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
 # to printable ASCII before it reaches the status line (CWE-150).
 # Invoker: { param([string[]]$Arguments) } returning ExitCode / Err like Invoke-Engine.
 function Invoke-EngineAction([string]$Description, [string[]]$Arguments, [scriptblock]$Invoker) {
-    $last = ''
     try { $r = & $Invoker $Arguments }
     catch { $r = [pscustomobject]@{ ExitCode = 1; Err = @([string]$_.Exception.Message) } }
     if ($r.ExitCode -eq 0) { return "${Description}: ok" }
-    $lines = @($r.Err)
+    return Get-EngineFailure $Description $r
+}
+
+# "<description>: FAILED - <last error line>", reduced to printable ASCII (CWE-150).
+function Get-EngineFailure([string]$Description, [object]$Result) {
+    $last = ''
+    $lines = @($Result.Err)
     if ($lines.Count -gt 0) { $last = [string]$lines[$lines.Count - 1] }
     $text = ConvertTo-PrintableAscii $last
     if (-not $text) { $text = 'unknown error' }
@@ -1216,6 +1221,212 @@ function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
     [Console]::Out.Write($at + $script:BgRed + $script:FgWhite + $script:Bold + $text + $script:Reset + $script:ClrEol)
     $key = [Console]::ReadKey($true)
     return ($key.KeyChar -ceq 'y' -or $key.KeyChar -ceq 'Y')
+}
+
+# ---------------- TEXT VIEWER ----------------
+# Built-in pager for L (logs) and i (inspect), instead of less. The text stays in memory.
+
+$script:ColourSequence = '\x1B\[[0-9;]*m'
+
+# First line that contains Text (case-insensitive), starting after From in the given
+# direction and wrapping around; -1 if there is none. Colour sequences are not text.
+function Find-ViewerMatch([string[]]$Lines, [string]$Text, [int]$From, [ValidateSet(1, -1)][int]$Direction) {
+    $count = $Lines.Count
+    if ($count -eq 0 -or $Text -eq '') { return -1 }
+    for ($i = 1; $i -le $count; $i++) {
+        $index = ($From + $Direction * $i) % $count
+        if ($index -lt 0) { $index += $count }
+        $plain = [regex]::Replace($Lines[$index], $script:ColourSequence, '')
+        if ($plain.IndexOf($Text, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $index }
+    }
+    return -1
+}
+
+# Cuts a line to Width visible characters. Colour sequences take no width and are
+# never cut in half; a line with colours ends with a reset, so a colour left open
+# does not leak into the next row.
+function Get-VisiblePrefix([string]$Line, [int]$Width) {
+    $sb = New-Object System.Text.StringBuilder
+    $visible = 0
+    $hasColour = $false
+    $i = 0
+    while ($i -lt $Line.Length) {
+        if ($Line[$i] -eq [char]27) {
+            $m = [regex]::Match($Line.Substring($i), '^' + $script:ColourSequence)
+            if ($m.Success) {
+                [void]$sb.Append($m.Value)
+                $hasColour = $true
+                $i += $m.Length
+                continue
+            }
+        }
+        if ($visible -ge $Width) { break }
+        $take = 1
+        if ([char]::IsHighSurrogate($Line[$i]) -and $i + 1 -lt $Line.Length -and [char]::IsLowSurrogate($Line[$i + 1])) { $take = 2 }
+        [void]$sb.Append($Line, $i, $take)
+        $visible++
+        $i += $take
+    }
+    if ($hasColour) { [void]$sb.Append($script:Reset) }
+    return $sb.ToString()
+}
+
+function Move-ViewerMatch([hashtable]$V, [string[]]$Lines, [int]$From, [int]$Direction, [int]$Body) {
+    $found = Find-ViewerMatch $Lines $V.Search $From $Direction
+    if ($found -lt 0) {
+        $V.Match = -1
+        $V.Note = 'not found'
+        return
+    }
+    $V.Match = $found
+    $V.Top = [Math]::Min($found, [Math]::Max(0, $Lines.Count - $Body))
+}
+
+# Applies a key to the viewer state V (Top, Match, Search, Editing, Edit, Note).
+# Body = rows available for text. Returns 'back' or ''.
+function Invoke-ViewerKey([hashtable]$V, [string[]]$Lines, [ConsoleKeyInfo]$Key, [int]$Body) {
+    $maxTop = [Math]::Max(0, $Lines.Count - $Body)
+    $page = [Math]::Max(1, $Body)
+    $c = $Key.KeyChar
+    $V.Note = ''
+
+    if ($V.Editing) {
+        if ($Key.Key -eq [ConsoleKey]::Escape) { $V.Editing = $false }
+        elseif ($Key.Key -eq [ConsoleKey]::Enter) {
+            $V.Editing = $false
+            if ($V.Edit -ne '') {
+                $V.Search = $V.Edit
+                # from the line before the top, so a match on the top line counts
+                Move-ViewerMatch $V $Lines ($V.Top - 1) 1 $Body
+            }
+        }
+        elseif ($Key.Key -eq [ConsoleKey]::Backspace -or $c -eq [char]8 -or $c -eq [char]127) {
+            if ($V.Edit.Length -gt 0) { $V.Edit = $V.Edit.Substring(0, $V.Edit.Length - 1) }
+        }
+        elseif ($c -ne [char]0 -and -not [char]::IsControl($c) -and -not [char]::IsSurrogate($c)) {
+            if ($V.Edit.Length -lt 40) { $V.Edit += [string]$c }
+        }
+        return ''
+    }
+
+    switch ($Key.Key) {
+        ([ConsoleKey]::Escape) { return 'back' }
+        ([ConsoleKey]::UpArrow) { $V.Top = [Math]::Max(0, $V.Top - 1); return '' }
+        ([ConsoleKey]::DownArrow) { $V.Top = [Math]::Min($maxTop, $V.Top + 1); return '' }
+        ([ConsoleKey]::PageUp) { $V.Top = [Math]::Max(0, $V.Top - $page); return '' }
+        ([ConsoleKey]::PageDown) { $V.Top = [Math]::Min($maxTop, $V.Top + $page); return '' }
+        ([ConsoleKey]::Home) { $V.Top = 0; return '' }
+        ([ConsoleKey]::End) { $V.Top = $maxTop; return '' }
+    }
+    switch -CaseSensitive ([string]$c) {
+        'q' { return 'back' }
+        'j' { $V.Top = [Math]::Min($maxTop, $V.Top + 1) }
+        'k' { $V.Top = [Math]::Max(0, $V.Top - 1) }
+        ' ' { $V.Top = [Math]::Min($maxTop, $V.Top + $page) }
+        'g' { $V.Top = 0 }
+        'G' { $V.Top = $maxTop }
+        '/' {
+            $V.Editing = $true
+            $V.Edit = ''
+        }
+        'n' { Step-ViewerMatch $V $Lines 1 $Body }
+        'N' { Step-ViewerMatch $V $Lines -1 $Body }
+    }
+    return ''
+}
+
+# n / N: from the match on screen; if the user scrolled away, from the top.
+function Step-ViewerMatch([hashtable]$V, [string[]]$Lines, [int]$Direction, [int]$Body) {
+    if ($V.Search -eq '') { return }
+    $from = $V.Top
+    if ($Direction -eq 1) { $from = $V.Top - 1 }
+    if ($V.Match -ge $V.Top -and $V.Match -lt $V.Top + $Body) { $from = $V.Match }
+    Move-ViewerMatch $V $Lines $from $Direction $Body
+}
+
+# One entry per terminal row: the text rows, then the status line.
+function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$Width, [int]$Height) {
+    $body = [Math]::Max(0, $Height - 1)
+    $rows = New-Object System.Collections.Generic.List[string]
+    for ($y = 0; $y -lt $body; $y++) {
+        $index = $V.Top + $y
+        $text = ''
+        if ($index -lt $Lines.Count) { $text = Get-VisiblePrefix $Lines[$index] $Width }
+        $rows.Add($text + $script:ClrEol)
+    }
+    if ($Height -lt 1) { return $rows.ToArray() }
+    $position = 0
+    if ($Lines.Count -gt 0) { $position = $V.Top + 1 }
+    $status = " $Title  line $position/$($Lines.Count)"
+    if ($V.Editing) { $status = " /$($V.Edit)" }
+    elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
+    elseif ($V.Search) { $status += "  /$($V.Search)" }
+    $rows.Add($script:Esc + '[7m' + (Format-Fit $status $Width 'l') + $script:Reset)
+    return $rows.ToArray()
+}
+
+# Runs until q / ESC / Ctrl+C. The caller invalidates its own previous frame afterwards.
+function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
+    # a TAB would move the cursor by an unknown number of columns
+    $text = [string[]]@($Lines | ForEach-Object { $_ -replace "`t", '    ' })
+    $V = @{ Top = 0; Match = -1; Search = ''; Editing = $false; Edit = ''; Note = '' }
+    $prev = @()
+    $lastW = -1
+    $lastH = -1
+    $dirty = $true
+    $first = $true
+    while ($true) {
+        $w = [Console]::WindowWidth
+        $h = [Math]::Max(1, [Console]::WindowHeight)
+        $body = [Math]::Max(0, $h - 1)
+        if ($first) {
+            if ($StartAtEnd) { $V.Top = [Math]::Max(0, $text.Count - $body) }
+            $first = $false
+        }
+        if ($w -ne $lastW -or $h -ne $lastH) {
+            $prev = @()
+            $lastW = $w
+            $lastH = $h
+            $dirty = $true
+        }
+        # a resize can leave Top past the new maximum
+        $V.Top = [Math]::Min($V.Top, [Math]::Max(0, $text.Count - $body))
+        if ($dirty) {
+            $frame = @(Get-ViewerFrame $Title $text $V $w $h)
+            $out = Get-FrameDiff $frame $prev
+            if ($out) { [Console]::Out.Write($out) }
+            $prev = $frame
+            $dirty = $false
+        }
+        $tick = [Diagnostics.Stopwatch]::StartNew()
+        while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            # Ctrl+C goes back to the monitor, it does not quit
+            if (Test-InterruptKey $key) { return }
+            if ((Invoke-ViewerKey $V $text $key $body) -eq 'back') { return }
+            $dirty = $true
+        }
+    }
+}
+
+# Logs: stdout first, then stderr (the engine's two streams cannot be interleaved
+# once captured separately); inspect: stdout. Returns the lines, or a failure message.
+function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
+    $arguments = [string[]]@('inspect', $Id)
+    $description = 'inspect'
+    if ($Kind -eq 'logs') {
+        $arguments = [string[]]@('logs', '--tail', '1000', $Id)
+        $description = 'logs'
+    }
+    try { $r = & $Invoker $arguments }
+    catch { $r = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @([string]$_.Exception.Message) } }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($l in @($r.Out) + @($r.Err)) { $lines.Add((Protect-LogLine ([string]$l))) }
+    if ($r.ExitCode -ne 0 -and @($r.Out).Count -eq 0) {
+        return [pscustomobject]@{ Lines = [string[]]@(); Message = (Get-EngineFailure $description $r) }
+    }
+    return [pscustomobject]@{ Lines = $lines.ToArray(); Message = '' }
 }
 
 # ---------------- MAIN ----------------
@@ -1350,6 +1561,29 @@ function Start-Kontop {
                             Request-Refresh $refresher
                         }
                         # the prompt or the progress line used the last row
+                        $prev = @()
+                    }
+                    { $_ -in 'logview', 'inspect' } {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        $label = 'inspect'
+                        $kind = 'inspect'
+                        if ($cmd -eq 'logview') { $label = 'log'; $kind = 'logs' }
+                        if ($rows[$S.Selected].Kind -eq 'group') {
+                            $S.Msg = "${label}: select a container, not a group"
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        $item = $rows[$S.Selected].Item
+                        $busy = " ${kind}: loading$($script:Sym.Ellipsis) "
+                        [Console]::Out.Write($script:Esc + "[$h;1H" + $script:BgCyan + $script:FgBlack + $busy + $script:Reset + $script:ClrEol)
+                        $source = Get-ViewerSource $kind ([string]$item.Id) { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
+                        if ($source.Message) {
+                            $S.Msg = $source.Message
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        else { Show-TextViewer ([string]$item.Name) $source.Lines ($cmd -eq 'logview') }
+                        # the viewer used the whole screen
                         $prev = @()
                     }
                     default {
