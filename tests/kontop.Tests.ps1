@@ -1396,7 +1396,10 @@ Add-Test 'Get-ViewerFrame shows name, position, searched text and not found; lin
     Assert-Equal 4 $f.Count 'one entry per terminal row'
     $plain = [regex]::Replace($f[3], '\x1B\[[0-9;]*[A-Za-z]', '')
     Assert-True ($plain.Contains('web-1')) 'container name'
-    Assert-True ($plain.Contains('line 1/4')) 'position'
+    Assert-True ($plain.Contains('line 3/4')) 'position is the last visible line, like less'
+    $scrolled = New-ViewerState
+    $scrolled.Top = 1
+    Assert-True (@(Get-ViewerFrame 'web-1' $lines $scrolled 20 4)[3].Contains('line 4/4')) 'scrolled to the end'
     $body = [regex]::Replace($f[1], '\x1B\[[0-9;]*[A-Za-z]', '')
     Assert-Equal 20 $body.Length 'long line cut to the width'
     $v.Search = 'red'
@@ -1409,6 +1412,11 @@ Add-Test 'Get-ViewerFrame shows name, position, searched text and not found; lin
     $v.Edit = 'ab'
     $f = @(Get-ViewerFrame 'web-1' $lines $v 40 4)
     Assert-True ($f[3].Contains('/ab')) 'prompt text'
+}
+
+Add-Test 'Get-ViewerFrame position never exceeds the line count' {
+    $f = @(Get-ViewerFrame 'web-1' ([string[]]@('a', 'b')) (New-ViewerState) 30 10)
+    Assert-True ($f[9].Contains('line 2/2')) 'short text'
 }
 
 Add-Test 'Get-ViewerFrame with no lines shows line 0/0' {
@@ -1438,6 +1446,20 @@ Add-Test 'Invoke-Engine All keeps stdout and stderr in arrival order' {
     Assert-Equal 'o1|e1|o2|e2' ((@($r.All) | ForEach-Object { $_.Trim() }) -join '|') 'merged'
     Assert-Equal 'o1|o2' ((@($r.Out) | ForEach-Object { $_.Trim() }) -join '|') 'Out unchanged'
     Assert-Equal 'e1|e2' ((@($r.Err) | ForEach-Object { $_.Trim() }) -join '|') 'Err unchanged'
+}
+
+Add-Test 'Get-ConfirmationAnswer: y/Y confirm, Ctrl+C interrupts, anything else declines' {
+    Assert-Equal 'yes' (Get-ConfirmationAnswer (New-Key ([ConsoleKey]::Y) 'y')) 'y'
+    Assert-Equal 'yes' (Get-ConfirmationAnswer (New-Key ([ConsoleKey]::Y) 'Y' -Shift)) 'Y'
+    Assert-Equal 'no' (Get-ConfirmationAnswer (New-Key ([ConsoleKey]::N) 'n')) 'n'
+    Assert-Equal 'no' (Get-ConfirmationAnswer (New-Key ([ConsoleKey]::Enter) ([char]13))) 'Enter'
+    Assert-Equal 'interrupt' (Get-ConfirmationAnswer (New-Key ([ConsoleKey]::C) ([char]3) -Ctrl)) 'Ctrl+C'
+}
+
+Add-Test 'Get-StatusLine places a coloured line on the given row and cuts it to the width' {
+    $e = [string][char]27
+    Assert-Equal "${e}[7;1H${e}[41m abc ${e}[0m${e}[K" (Get-StatusLine ' abc ' "${e}[41m" 20 7) 'full line'
+    Assert-Equal "${e}[2;1H${e}[41m ab${e}[0m${e}[K" (Get-StatusLine ' abcdef' "${e}[41m" 3 2) 'cut'
 }
 
 Add-Test 'Get-EngineFailure reduces the last error line to printable ASCII' {

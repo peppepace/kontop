@@ -1223,14 +1223,28 @@ function Get-EngineFailure([string]$Description, [object]$Result) {
     return "${Description}: FAILED $($script:Sym.Dash) $text"
 }
 
-# Red line on the last row; only y / Y confirms.
+# A coloured line on the last row of the window.
+function Get-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
+    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    return $script:Esc + "[$Height;1H" + $Colour + $Text + $script:Reset + $script:ClrEol
+}
+
+function Write-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
+    [Console]::Out.Write((Get-StatusLine $Text $Colour $Width $Height))
+}
+
+# Only y / Y confirms; Ctrl+C quits the monitor like in bash (trap 'exit 130' INT).
+# Returns 'yes', 'no' or 'interrupt'.
+function Get-ConfirmationAnswer([ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+    if ($Key.KeyChar -ceq 'y' -or $Key.KeyChar -ceq 'Y') { return 'yes' }
+    return 'no'
+}
+
+# Red line on the last row.
 function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
-    $text = " $Prompt [y/N] "
-    if ($text.Length -gt $Width) { $text = $text.Substring(0, $Width) }
-    $at = $script:Esc + "[$Height;1H"
-    [Console]::Out.Write($at + $script:BgRed + $script:FgWhite + $script:Bold + $text + $script:Reset + $script:ClrEol)
-    $key = [Console]::ReadKey($true)
-    return ($key.KeyChar -ceq 'y' -or $key.KeyChar -ceq 'Y')
+    Write-StatusLine " $Prompt [y/N] " ($script:BgRed + $script:FgWhite + $script:Bold) $Width $Height
+    return Get-ConfirmationAnswer ([Console]::ReadKey($true))
 }
 
 # ---------------- SHELL ----------------
@@ -1440,8 +1454,8 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
         $rows.Add($text + $script:ClrEol)
     }
     if ($Height -lt 1) { return $rows.ToArray() }
-    $position = 0
-    if ($Lines.Count -gt 0) { $position = $V.Top + 1 }
+    # like less: the last line on screen
+    $position = [Math]::Min($Lines.Count, $V.Top + $body)
     $status = " $Title  line $position/$($Lines.Count)"
     if ($V.Editing) { $status = " /$($V.Edit)" }
     elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
@@ -1453,7 +1467,7 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
 # Runs until q / ESC / Ctrl+C. The caller invalidates its own previous frame afterwards.
 function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
     # a TAB would move the cursor by an unknown number of columns
-    $text = [string[]]@($Lines | ForEach-Object { $_ -replace "`t", '    ' })
+    $text = [string[]]@($Lines -replace "`t", '    ')
     $V = @{ Top = 0; Match = -1; Search = ''; Editing = $false; Edit = ''; Note = '' }
     $prev = @()
     $lastW = -1
@@ -1786,11 +1800,12 @@ function Start-Kontop {
                         }
                         $confirmed = $plan.Prompts.Count -gt 0
                         foreach ($q in $plan.Prompts) {
-                            if (-not (Read-Confirmation $q $w $h)) { $confirmed = $false; break }
+                            $answer = Read-Confirmation $q $w $h
+                            if ($answer -eq 'interrupt') { $code = 130; break main }
+                            if ($answer -ne 'yes') { $confirmed = $false; break }
                         }
                         if ($confirmed) {
-                            $busy = " $($plan.Description): in progress$($script:Sym.Ellipsis) "
-                            [Console]::Out.Write($script:Esc + "[$h;1H" + $script:BgCyan + $script:FgBlack + $busy + $script:Reset + $script:ClrEol)
+                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
                             $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
                             $S.MsgTime = [datetime]::Now
                             # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
@@ -1811,8 +1826,7 @@ function Start-Kontop {
                             break
                         }
                         $item = $rows[$S.Selected].Item
-                        $busy = " ${kind}: loading$($script:Sym.Ellipsis) "
-                        [Console]::Out.Write($script:Esc + "[$h;1H" + $script:BgCyan + $script:FgBlack + $busy + $script:Reset + $script:ClrEol)
+                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
                         $source = Get-ViewerSource $kind ([string]$item.Id) { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
                         if ($source.Message) {
                             $S.Msg = $source.Message
@@ -1832,7 +1846,7 @@ function Start-Kontop {
                         }
                         try { Show-LiveLogs $engine $rows[$S.Selected] }
                         catch {
-                            $S.Msg = 'logs: FAILED ' + $script:Sym.Dash + ' ' + (ConvertTo-PrintableAscii $_.Exception.Message)
+                            $S.Msg = Get-EngineFailure 'logs' ([pscustomobject]@{ Err = @($_.Exception.Message) })
                             $S.MsgTime = [datetime]::Now
                         }
                         # the log screen used the whole screen
@@ -1843,7 +1857,7 @@ function Start-Kontop {
                         if ($rows.Count -eq 0) { break }
                         try { Enter-ContainerShell $engine $rows[$S.Selected] $S }
                         catch {
-                            $S.Msg = 'shell: FAILED ' + $script:Sym.Dash + ' ' + (ConvertTo-PrintableAscii $_.Exception.Message)
+                            $S.Msg = Get-EngineFailure 'shell' ([pscustomobject]@{ Err = @($_.Exception.Message) })
                             $S.MsgTime = [datetime]::Now
                         }
                         # the shell used the whole screen
