@@ -1135,6 +1135,119 @@ Add-Test 'Get-HelpLines lists the keys with the viewer instead of less' {
     Assert-True $text.Contains('Press any key to go back...') 'last line'
 }
 
+# ---------------- ACTIONS ----------------
+
+function New-ActionSnapshot {
+    return @(
+        [pscustomobject]@{ Name = 'web'; Id = 'id1'; State = 'running'; Project = '-' }
+        [pscustomobject]@{ Name = 'old'; Id = 'id2'; State = 'exited'; Project = '-' }
+        [pscustomobject]@{ Name = 'frozen'; Id = 'id3'; State = 'paused'; Project = '-' }
+        [pscustomobject]@{ Name = 'blog-app'; Id = 'id4'; State = 'running'; Project = 'blog' }
+        [pscustomobject]@{ Name = 'blog-db'; Id = 'id5'; State = 'exited'; Project = 'blog' }
+        [pscustomobject]@{ Name = 'shop-app'; Id = 'id6'; State = 'exited'; Project = 'shop' }
+        [pscustomobject]@{ Name = 'shop-db'; Id = 'id7'; State = 'exited'; Project = 'shop' }
+    )
+}
+
+function New-ActionRow([string]$Name) {
+    $item = New-ActionSnapshot | Where-Object { $_.Name -eq $Name }
+    return [pscustomobject]@{ Kind = 'container'; Key = $item.Id; Item = $item }
+}
+
+function New-GroupActionRow([string]$Project) {
+    return [pscustomobject]@{ Kind = 'group'; Key = "@G:$Project"; Project = $Project; Total = 2; Active = 1 }
+}
+
+Add-Test 'Get-ActionPlan stops a running container and starts an exited one' {
+    $s = New-ActionSnapshot
+    $p = Get-ActionPlan 'startstop' (New-ActionRow 'web') $s
+    Assert-Equal "Stop 'web'?" ($p.Prompts -join '|') 'stop prompt'
+    Assert-Equal 'stop,id1' ($p.Arguments -join ',') 'stop args'
+    Assert-Equal 'stop web' $p.Description 'stop description'
+    $p = Get-ActionPlan 'startstop' (New-ActionRow 'old') $s
+    Assert-Equal "Start 'old'?" ($p.Prompts -join '|') 'start prompt'
+    Assert-Equal 'start,id2' ($p.Arguments -join ',') 'start args'
+}
+
+Add-Test 'Get-ActionPlan startstop on a group' {
+    $s = New-ActionSnapshot
+    $p = Get-ActionPlan 'startstop' (New-GroupActionRow 'blog') $s
+    Assert-Equal "Stop stack 'blog' (1 active containers)?" ($p.Prompts -join '|') 'stop prompt'
+    Assert-Equal 'stop,id4' ($p.Arguments -join ',') 'only the active ids'
+    Assert-Equal 'stop stack blog' $p.Description 'description'
+    $p = Get-ActionPlan 'startstop' (New-GroupActionRow 'shop') $s
+    Assert-Equal "Start stack 'shop' (2 containers)?" ($p.Prompts -join '|') 'start prompt'
+    Assert-Equal 'start,id6,id7' ($p.Arguments -join ',') 'the inactive ids'
+    $p = Get-ActionPlan 'startstop' (New-GroupActionRow '-') $s
+    Assert-Equal 'start/stop: these containers do not belong to a compose project' $p.Message 'dash group'
+    $p = Get-ActionPlan 'startstop' (New-GroupActionRow 'nope') $s
+    Assert-Equal 0 @($p.Prompts).Count 'empty group: nothing to ask'
+    Assert-Equal '' ([string]$p.Message) 'empty group: no message'
+}
+
+Add-Test 'Get-ActionPlan restart' {
+    $s = New-ActionSnapshot
+    $p = Get-ActionPlan 'restart' (New-ActionRow 'web') $s
+    Assert-Equal "Restart 'web'?" ($p.Prompts -join '|') 'prompt'
+    Assert-Equal 'restart,id1' ($p.Arguments -join ',') 'args'
+    $p = Get-ActionPlan 'restart' (New-GroupActionRow 'blog') $s
+    Assert-Equal "Restart stack 'blog' (2 containers)?" ($p.Prompts -join '|') 'group prompt'
+    Assert-Equal 'restart,id4,id5' ($p.Arguments -join ',') 'group args'
+    Assert-Equal 'restart stack blog' $p.Description 'group description'
+    $p = Get-ActionPlan 'restart' (New-GroupActionRow '-') $s
+    Assert-Equal 'restart: these containers do not belong to a compose project' $p.Message 'dash group'
+}
+
+Add-Test 'Get-ActionPlan pause, unpause and not running' {
+    $s = New-ActionSnapshot
+    $p = Get-ActionPlan 'pause' (New-ActionRow 'web') $s
+    Assert-Equal "Pause 'web'?" ($p.Prompts -join '|') 'pause prompt'
+    Assert-Equal 'pause,id1' ($p.Arguments -join ',') 'pause args'
+    $p = Get-ActionPlan 'pause' (New-ActionRow 'frozen') $s
+    Assert-Equal "Unpause 'frozen'?" ($p.Prompts -join '|') 'unpause prompt'
+    Assert-Equal 'unpause,id3' ($p.Arguments -join ',') 'unpause args'
+    $p = Get-ActionPlan 'pause' (New-ActionRow 'old') $s
+    Assert-Equal 'pause old: the container is not running (exited)' $p.Message 'not running'
+    Assert-Equal 0 @($p.Prompts).Count 'no prompt'
+}
+
+Add-Test 'Get-ActionPlan kill and remove' {
+    $s = New-ActionSnapshot
+    $p = Get-ActionPlan 'kill' (New-ActionRow 'web') $s
+    Assert-Equal "Kill 'web'?" ($p.Prompts -join '|') 'kill prompt'
+    Assert-Equal 'kill,id1' ($p.Arguments -join ',') 'kill args'
+    Assert-Equal 'kill web' $p.Description 'kill description'
+    $p = Get-ActionPlan 'remove' (New-ActionRow 'web') $s
+    Assert-Equal 2 @($p.Prompts).Count 'active: two prompts'
+    Assert-Equal "Permanently remove 'web'?" $p.Prompts[0] 'first'
+    Assert-Equal "'web' is active: force removal (kill + rm)?" $p.Prompts[1] 'second'
+    Assert-Equal 'rm,-f,id1' ($p.Arguments -join ',') 'forced'
+    Assert-Equal 'rm -f web' $p.Description 'forced description'
+    $p = Get-ActionPlan 'remove' (New-ActionRow 'old') $s
+    Assert-Equal "Permanently remove 'old'?" ($p.Prompts -join '|') 'exited: one prompt'
+    Assert-Equal 'rm,id2' ($p.Arguments -join ',') 'plain'
+    Assert-Equal 'rm old' $p.Description 'plain description'
+}
+
+Add-Test 'Get-ActionPlan refuses a group for kill, remove and pause' {
+    $s = New-ActionSnapshot
+    $g = New-GroupActionRow 'blog'
+    Assert-Equal 'kill: select a container, not a group' (Get-ActionPlan 'kill' $g $s).Message 'kill'
+    Assert-Equal 'rm: select a container, not a group' (Get-ActionPlan 'remove' $g $s).Message 'remove'
+    Assert-Equal 'pause: select a container, not a group' (Get-ActionPlan 'pause' $g $s).Message 'pause'
+}
+
+Add-Test 'Invoke-EngineAction reports ok and the reduced last error line' {
+    $calls = New-Object System.Collections.Generic.List[string]
+    $ok = { param([string[]]$Arguments) $calls.Add($Arguments -join ' '); [pscustomobject]@{ ExitCode = 0; Out = @(); Err = @() } }
+    Assert-Equal 'stop x: ok' (Invoke-EngineAction 'stop x' @('stop', 'x') $ok) 'ok'
+    Assert-Equal 'stop x' ($calls -join '|') 'arguments reach the invoker'
+    $fail = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @('warn', "Error: No such container: x$([char]27)[2J") } }
+    Assert-Equal "stop x: FAILED $([char]0x2014) Error: No such container: x[2J" (Invoke-EngineAction 'stop x' @('stop', 'x') $fail) 'failed'
+    $silent = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @() } }
+    Assert-Equal "stop x: FAILED $([char]0x2014) unknown error" (Invoke-EngineAction 'stop x' @('stop', 'x') $silent) 'empty'
+}
+
 Add-Test 'Get-SelfName strips path and extension and keeps safe characters' {
     Assert-Equal 'PTOP' (Get-SelfName 'C:\tools\PTOP.ps1') 'path'
     Assert-Equal 'kontop' (Get-SelfName '') 'empty'

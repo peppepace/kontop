@@ -597,6 +597,7 @@ $script:FgYellow = $script:Esc + '[33m'
 $script:FgWhite = $script:Esc + '[97m'
 $script:BgGreen = $script:Esc + '[42m'
 $script:BgCyan = $script:Esc + '[46m'
+$script:BgRed = $script:Esc + '[41m'
 $script:ClrEol = $script:Esc + '[K'
 # Autowrap off (a too-long line is clipped) and synchronized output (mode 2026).
 $script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
@@ -1097,6 +1098,126 @@ function Show-Help([string]$Self) {
     return [Console]::ReadKey($true)
 }
 
+# ---------------- ACTIONS ----------------
+
+# What an action on the selected row would do, without doing it: either a Message
+# (not applicable, or nothing to do when empty) or the Prompts to confirm, then
+# Description + Arguments for the engine. Texts are those of the bash version.
+function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'remove')][string]$Action,
+                        [object]$Row, [object[]]$Snapshot) {
+    $plan = [pscustomobject]@{ Message = ''; Prompts = [string[]]@(); Description = ''; Arguments = [string[]]@() }
+    if ($Row.Kind -eq 'group') {
+        $project = [string]$Row.Project
+        if ($Action -eq 'startstop' -or $Action -eq 'restart') {
+            $label = 'start/stop'
+            if ($Action -eq 'restart') { $label = 'restart' }
+            if ($project -ceq '-') {
+                $plan.Message = "${label}: these containers do not belong to a compose project"
+                return $plan
+            }
+            $verb = $Action
+            $ids = @()
+            if ($Action -eq 'restart') {
+                $ids = @(Get-GroupIds $Snapshot $project 'all')
+            }
+            else {
+                $ids = @(Get-GroupIds $Snapshot $project 'active')
+                $verb = 'stop'
+                if ($ids.Count -eq 0) {
+                    $ids = @(Get-GroupIds $Snapshot $project 'inactive')
+                    $verb = 'start'
+                }
+            }
+            if ($ids.Count -eq 0) { return $plan }
+            $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) stack '$project'"
+            if ($verb -eq 'stop') { $what += " ($($ids.Count) active containers)?" }
+            else { $what += " ($($ids.Count) containers)?" }
+            $plan.Prompts = [string[]]@($what)
+            $plan.Description = "$verb stack $project"
+            $plan.Arguments = [string[]]@(@($verb) + $ids)
+            return $plan
+        }
+        $names = @{ kill = 'kill'; remove = 'rm'; pause = 'pause' }
+        $plan.Message = "$($names[$Action]): select a container, not a group"
+        return $plan
+    }
+
+    $name = [string]$Row.Item.Name
+    $id = [string]$Row.Item.Id
+    $state = [string]$Row.Item.State
+    switch ($Action) {
+        'startstop' {
+            $verb = 'start'
+            if (Test-ActiveState $state) { $verb = 'stop' }
+            $plan.Prompts = [string[]]@("$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) '$name'?")
+            $plan.Description = "$verb $name"
+            $plan.Arguments = [string[]]@($verb, $id)
+        }
+        'restart' {
+            $plan.Prompts = [string[]]@("Restart '$name'?")
+            $plan.Description = "restart $name"
+            $plan.Arguments = [string[]]@('restart', $id)
+        }
+        'kill' {
+            $plan.Prompts = [string[]]@("Kill '$name'?")
+            $plan.Description = "kill $name"
+            $plan.Arguments = [string[]]@('kill', $id)
+        }
+        'pause' {
+            if ($state -ceq 'paused') {
+                $plan.Prompts = [string[]]@("Unpause '$name'?")
+                $plan.Description = "unpause $name"
+                $plan.Arguments = [string[]]@('unpause', $id)
+            }
+            elseif ($state -ceq 'running') {
+                $plan.Prompts = [string[]]@("Pause '$name'?")
+                $plan.Description = "pause $name"
+                $plan.Arguments = [string[]]@('pause', $id)
+            }
+            else { $plan.Message = "pause ${name}: the container is not running ($state)" }
+        }
+        'remove' {
+            # 'rm' fails on an active container: a second confirmation precedes the forced removal
+            if (Test-ActiveState $state) {
+                $plan.Prompts = [string[]]@("Permanently remove '$name'?", "'$name' is active: force removal (kill + rm)?")
+                $plan.Description = "rm -f $name"
+                $plan.Arguments = [string[]]@('rm', '-f', $id)
+            }
+            else {
+                $plan.Prompts = [string[]]@("Permanently remove '$name'?")
+                $plan.Description = "rm $name"
+                $plan.Arguments = [string[]]@('rm', $id)
+            }
+        }
+    }
+    return $plan
+}
+
+# Runs one engine command and returns the status message. The engine text is reduced
+# to printable ASCII before it reaches the status line (CWE-150).
+# Invoker: { param([string[]]$Arguments) } returning ExitCode / Err like Invoke-Engine.
+function Invoke-EngineAction([string]$Description, [string[]]$Arguments, [scriptblock]$Invoker) {
+    $last = ''
+    try { $r = & $Invoker $Arguments }
+    catch { $r = [pscustomobject]@{ ExitCode = 1; Err = @([string]$_.Exception.Message) } }
+    if ($r.ExitCode -eq 0) { return "${Description}: ok" }
+    $lines = @($r.Err)
+    if ($lines.Count -gt 0) { $last = [string]$lines[$lines.Count - 1] }
+    $text = ConvertTo-PrintableAscii $last
+    if (-not $text) { $text = 'unknown error' }
+    return "${Description}: FAILED $($script:Sym.Dash) $text"
+}
+
+# Red line on the last row; only y / Y confirms.
+function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
+    $text = " $Prompt [y/N] "
+    if ($text.Length -gt $Width) { $text = $text.Substring(0, $Width) }
+    $at = $script:Esc + "[$Height;1H"
+    [Console]::Out.Write($at + $script:BgRed + $script:FgWhite + $script:Bold + $text + $script:Reset + $script:ClrEol)
+    $key = [Console]::ReadKey($true)
+    return ($key.KeyChar -ceq 'y' -or $key.KeyChar -ceq 'Y')
+}
+
 # ---------------- MAIN ----------------
 
 function Start-Kontop {
@@ -1205,6 +1326,30 @@ function Start-Kontop {
                         $k = Show-Help $S.Self
                         if (Test-InterruptKey $k) { $code = 130; break main }
                         # the help used the screen: every line is rewritten
+                        $prev = @()
+                    }
+                    { $_ -in 'startstop', 'restart', 'pause', 'kill', 'remove' } {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        $plan = Get-ActionPlan $cmd $rows[$S.Selected] @($shared.Snapshot)
+                        if ($plan.Message) {
+                            $S.Msg = $plan.Message
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        $confirmed = $plan.Prompts.Count -gt 0
+                        foreach ($q in $plan.Prompts) {
+                            if (-not (Read-Confirmation $q $w $h)) { $confirmed = $false; break }
+                        }
+                        if ($confirmed) {
+                            $busy = " $($plan.Description): in progress$($script:Sym.Ellipsis) "
+                            [Console]::Out.Write($script:Esc + "[$h;1H" + $script:BgCyan + $script:FgBlack + $busy + $script:Reset + $script:ClrEol)
+                            $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
+                            $S.MsgTime = [datetime]::Now
+                            # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
+                            Request-Refresh $refresher
+                        }
+                        # the prompt or the progress line used the last row
                         $prev = @()
                     }
                     default {
