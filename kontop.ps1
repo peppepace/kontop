@@ -1229,6 +1229,43 @@ function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
     return ($key.KeyChar -ceq 'y' -or $key.KeyChar -ceq 'Y')
 }
 
+# ---------------- SHELL ----------------
+
+# Why a shell cannot be opened on $Row (status message), or '' when it can.
+# Invoker: { param([string[]]$Arguments) } returning ExitCode like Invoke-Engine.
+function Get-ShellRefusal([object]$Row, [scriptblock]$Invoker) {
+    if ($Row.Kind -eq 'group') { return Get-GroupMessage 'shell' }
+    $name = [string]$Row.Item.Name
+    $state = [string]$Row.Item.State
+    if ($state -cne 'running') { return "shell ${name}: the container is not running ($state)" }
+    # minimal (distroless) images have no shell
+    try { $r = & $Invoker @('exec', [string]$Row.Item.Id, 'sh', '-c', 'exit 0') }
+    catch { $r = [pscustomobject]@{ ExitCode = 1 } }
+    if ($r.ExitCode -ne 0) { return "shell ${name}: no shell available in the container" }
+    return ''
+}
+
+# bash if present, otherwise sh; chosen inside the container with one exec, so leaving
+# with a non-zero code does not open a second shell. The console stays attached to the
+# engine (no redirection), like bash: the screen is cleared and the shell runs in place.
+function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
+    $message = Get-ShellRefusal $Row { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments }
+    if ($message) {
+        $S.Msg = $message
+        $S.MsgTime = [datetime]::Now
+        return
+    }
+    try {
+        [Console]::TreatControlCAsInput = $false
+        [Console]::Out.Write($script:Esc + '[2J' + $script:Esc + '[H' + $script:Esc + '[?25h')
+        & $Engine exec -it ([string]$Row.Item.Id) sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'
+    }
+    finally {
+        [Console]::TreatControlCAsInput = $true
+        [Console]::Out.Write($script:Esc + '[?25l')
+    }
+}
+
 # ---------------- TEXT VIEWER ----------------
 # Built-in pager for L (logs) and i (inspect), instead of less. The text stays in memory.
 
@@ -1757,6 +1794,17 @@ function Start-Kontop {
                             $S.MsgTime = [datetime]::Now
                         }
                         # the log screen used the whole screen
+                        $prev = @()
+                    }
+                    'shell' {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        try { Enter-ContainerShell $engine $rows[$S.Selected] $S }
+                        catch {
+                            $S.Msg = 'shell: FAILED ' + $script:Sym.Dash + ' ' + (ConvertTo-PrintableAscii $_.Exception.Message)
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        # the shell used the whole screen
                         $prev = @()
                     }
                     default {

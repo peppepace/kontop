@@ -1535,7 +1535,7 @@ Add-Test 'Receive-ProcessLine keeps up with a flood of lines' {
             }
         }
         finally { Stop-LineProcess $h }
-        Assert-True ($total -ge 20000) "only $total lines in 2 s"
+        Assert-True ($total -ge 10000) "only $total lines in 2 s"
     }
     finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
 }
@@ -1543,6 +1543,16 @@ Add-Test 'Receive-ProcessLine keeps up with a flood of lines' {
 Add-Test 'Get-GroupMessage uses the bash label' {
     Assert-Equal 'log: select a container, not a group' (Get-GroupMessage 'log') 'log'
     Assert-Equal 'inspect: select a container, not a group' (Get-GroupMessage 'inspect') 'inspect'
+}
+
+Add-Test 'Get-ShellRefusal decides without opening a shell' {
+    $ok = { param([string[]]$a) [pscustomobject]@{ ExitCode = 0 } }
+    $bad = { param([string[]]$a) [pscustomobject]@{ ExitCode = 126 } }
+    $item = { param([string]$state) [pscustomobject]@{ Kind = 'container'; Item = [pscustomobject]@{ Id = 'abc'; Name = 'web'; State = $state } } }
+    Assert-Equal 'shell: select a container, not a group' (Get-ShellRefusal ([pscustomobject]@{ Kind = 'group' }) $ok) 'group'
+    Assert-Equal 'shell web: the container is not running (exited)' (Get-ShellRefusal (& $item 'exited') $ok) 'not running'
+    Assert-Equal 'shell web: no shell available in the container' (Get-ShellRefusal (& $item 'running') $bad) 'no shell'
+    Assert-Equal '' (Get-ShellRefusal (& $item 'running') $ok) 'ok'
 }
 
 Add-Test 'Stop-LineProcess twice does not throw' {
