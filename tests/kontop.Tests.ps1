@@ -1432,6 +1432,81 @@ Add-Test 'Get-EngineFailure reduces the last error line to printable ASCII' {
     Assert-Equal "logs: FAILED $([char]0x2014) unknown error" (Get-EngineFailure 'logs' $r2) 'empty'
 }
 
+# ---------------- LIVE LOGS ----------------
+
+# Reads until Ended (or the deadline) and always stops the process.
+function Read-AllProcessLines([hashtable]$Handle, [int]$TimeoutMs) {
+    $all = New-Object System.Collections.Generic.List[string]
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try {
+        while (-not $Handle.Ended -and $sw.ElapsedMilliseconds -lt $TimeoutMs) {
+            foreach ($l in @(Receive-ProcessLine $Handle)) { $all.Add([string]$l) }
+            Start-Sleep -Milliseconds 20
+        }
+    }
+    finally { Stop-LineProcess $Handle }
+    return [string[]]$all.ToArray()
+}
+
+Add-Test 'Start-LineProcess delivers a line and then ends' {
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'echo', 'hello')
+    $lines = @(Read-AllProcessLines $h 3000)
+    Assert-Equal 1 $lines.Count 'line count'
+    Assert-Equal 'hello' $lines[0] 'line'
+    Assert-True $h.Ended 'Ended'
+}
+
+Add-Test 'Start-LineProcess decodes UTF-8' {
+    $fixture = Join-Path $PSScriptRoot 'fixtures\utf8.txt'
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'type', $fixture)
+    $lines = @(Read-AllProcessLines $h 3000)
+    Assert-Equal 2 $lines.Count 'line count'
+    Assert-Equal ('caf' + [char]0xE9) $lines[0] 'first line'
+    Assert-Equal ('porta 8080' + [char]0x2192 + '80') $lines[1] 'second line'
+}
+
+Add-Test 'Start-LineProcess is not ended while the process is alive' {
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'ping', '-n', '30', '127.0.0.1')
+    $procId = $h.Process.Id
+    try {
+        Start-Sleep -Milliseconds 300
+        [void](Receive-ProcessLine $h)
+        Assert-False $h.Ended 'Ended while running'
+    }
+    finally { Stop-LineProcess $h }
+    Assert-True ($null -eq (Get-Process -Id $procId -ErrorAction SilentlyContinue)) 'process stopped'
+}
+
+Add-Test 'Receive-ProcessLine ends only when both streams are done and the process has exited' {
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'ping', '-n', '30', '127.0.0.1')
+    try {
+        # streams finished (as after EOF) while the process still runs
+        $h.OutTask = $null
+        $h.ErrTask = $null
+        [void](Receive-ProcessLine $h)
+        Assert-False $h.Ended 'Ended with the process alive'
+        $h.Process.Kill()
+        [void]$h.Process.WaitForExit(2000)
+        [void](Receive-ProcessLine $h)
+        Assert-True $h.Ended 'Ended after the process exited'
+    }
+    finally { Stop-LineProcess $h }
+}
+
+Add-Test 'Start-LineProcess rejects arguments outside the whitelist' {
+    foreach ($bad in @('a b', 'a"b', 'a;b', 'a&b', '')) {
+        $threw = $false
+        try { [void](Start-LineProcess 'cmd.exe' @('/c', $bad)) } catch { $threw = $true }
+        Assert-True $threw "argument <$bad> accepted"
+    }
+}
+
+Add-Test 'Stop-LineProcess twice does not throw' {
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'echo', 'x')
+    Stop-LineProcess $h
+    Stop-LineProcess $h
+}
+
 # ---------------- RUNNER ----------------
 
 # A missing script makes every test FAIL instead of aborting the run.

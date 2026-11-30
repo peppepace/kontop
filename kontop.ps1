@@ -1429,6 +1429,111 @@ function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
     return [pscustomobject]@{ Lines = $lines.ToArray(); Message = '' }
 }
 
+# ---------------- LIVE LOGS ----------------
+
+# Child process with stdout and stderr read line by line, without threads or events:
+# one ReadLineAsync() stays pending per stream and Receive-ProcessLine polls it.
+# Arguments are joined with a space, so none may contain anything that would need
+# quoting; the file name is set separately and may contain spaces.
+function Start-LineProcess([string]$FileName, [string[]]$Arguments) {
+    foreach ($a in $Arguments) {
+        if ($a -cnotmatch '^[A-Za-z0-9_.:/\\=-]+$') { throw "Error: unsafe argument for the engine: $a" }
+    }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FileName
+    $info.Arguments = ($Arguments -join ' ')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = $true
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $info.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    [void]$proc.Start()
+    # nothing is ever sent: the child sees an immediate end of input, like bash "< /dev/null"
+    $proc.StandardInput.Close()
+    return @{
+        Process = $proc
+        OutReader = $proc.StandardOutput; OutTask = $proc.StandardOutput.ReadLineAsync()
+        ErrReader = $proc.StandardError; ErrTask = $proc.StandardError.ReadLineAsync()
+        Ended = $false
+    }
+}
+
+# Completed lines since the last call (stdout, then stderr); reads are re-armed.
+# A stream is finished when its read returns null; Ended also needs the process gone.
+function Receive-ProcessLine([hashtable]$Handle) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($name in @('Out', 'Err')) {
+        $taskKey = $name + 'Task'
+        $count = 0
+        # the cap keeps one flooded stream from starving the key check
+        while ($null -ne $Handle[$taskKey] -and $Handle[$taskKey].IsCompleted -and $count -lt 2000) {
+            $line = $null
+            try { $line = $Handle[$taskKey].Result } catch { $line = $null }
+            if ($null -eq $line) { $Handle[$taskKey] = $null; break }
+            $lines.Add([string]$line)
+            $count++
+            try { $Handle[$taskKey] = $Handle[$name + 'Reader'].ReadLineAsync() } catch { $Handle[$taskKey] = $null }
+        }
+    }
+    if ($null -eq $Handle.OutTask -and $null -eq $Handle.ErrTask -and $Handle.Process.HasExited) { $Handle.Ended = $true }
+    return [string[]]$lines.ToArray()
+}
+
+# Idempotent and never throws; nothing is left running.
+function Stop-LineProcess([hashtable]$Handle) {
+    $proc = $Handle.Process
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            # it can exit between the check and the kill
+            try { $proc.Kill() } catch { }
+        }
+        [void]$proc.WaitForExit(2000)
+    }
+    catch { }
+    try { $proc.Dispose() } catch { }
+    $Handle.Process = $null
+}
+
+# Live follow (bash action_logs): q or ESC goes back, Ctrl+C too. The caller
+# invalidates its previous frame afterwards.
+function Show-LiveLogs([string]$Engine, [object]$Row) {
+    $item = $Row.Item
+    $enginePath = (Get-Command -Name $Engine -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $rule = '-' * 60
+    $w = [Console]::Out
+    $w.Write($script:Esc + '[2J' + $script:Esc + '[H')
+    $w.Write($script:Bold + (Protect-LogLine "Logs of $($item.Name) ($($item.Id)) $($script:Sym.Dash) live follow") + $script:Reset + "`r`n")
+    $w.Write($script:Dim + 'q or ESC: back to the monitor   (L from the monitor: logs in a viewer, to scroll and search)' + $script:Reset + "`r`n")
+    $w.Write($rule + "`r`n")
+    $handle = Start-LineProcess $enginePath ([string[]]@('logs', '-f', '--tail', '200', [string]$item.Id))
+    try {
+        while ($true) {
+            $text = New-Object System.Text.StringBuilder
+            foreach ($l in @(Receive-ProcessLine $handle)) { [void]$text.Append((Protect-LogLine $l)).Append("`r`n") }
+            if ($text.Length -gt 0) { $w.Write($text.ToString()) }
+            if ($handle.Ended) {
+                # container stopped or removed: wait for a key
+                $w.Write("`r`n" + $rule + "`r`n" + $script:Dim + 'Stream ended. Press any key to go back...' + $script:Reset)
+                [void][Console]::ReadKey($true)
+                return
+            }
+            $tick = [Diagnostics.Stopwatch]::StartNew()
+            while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if (Test-InterruptKey $key) { return }
+                if ($key.Key -eq [ConsoleKey]::Escape -or $key.KeyChar -ceq 'q') { return }
+            }
+        }
+    }
+    finally { Stop-LineProcess $handle }
+}
+
 # ---------------- MAIN ----------------
 
 function Start-Kontop {
@@ -1584,6 +1689,22 @@ function Start-Kontop {
                         }
                         else { Show-TextViewer ([string]$item.Name) $source.Lines ($cmd -eq 'logview') }
                         # the viewer used the whole screen
+                        $prev = @()
+                    }
+                    'logs' {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        if ($rows[$S.Selected].Kind -eq 'group') {
+                            $S.Msg = 'logs: select a container, not a group'
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        try { Show-LiveLogs $engine $rows[$S.Selected] }
+                        catch {
+                            $S.Msg = 'logs: FAILED ' + $script:Sym.Dash + ' ' + (ConvertTo-PrintableAscii $_.Exception.Message)
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        # the log screen used the whole screen
                         $prev = @()
                     }
                     default {
