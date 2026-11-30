@@ -1,8 +1,9 @@
 # kontop
 
 An interactive, htop-style monitor for your containers, written as a single
-bash script. It works with **docker** and **podman**, on Linux and macOS, and
-runs on the stock macOS bash (3.2) with no extra packages.
+script: bash for Linux and macOS, PowerShell for Windows. It works with
+**docker** and **podman**, and the bash version runs on the stock macOS bash
+(3.2) with no extra packages.
 
 ![kontop showing containers grouped by compose project](docs/screenshot.png)
 
@@ -38,6 +39,8 @@ binary to download and install, or needs a language runtime. This one is a
 - Flicker-free: only the lines that changed are redrawn.
 
 ## Requirements
+
+On Linux and macOS (for Windows, see [Windows (PowerShell)](#windows-powershell)):
 
 - bash 3.2 or later
 - docker or podman
@@ -129,6 +132,61 @@ The first five are always shown; the others appear as the terminal gets wider.
 - **IMAGE** is the last component of the image name, without registry or digest.
 - The CPU meter is scaled on the number of CPUs reported by the engine, which
   on Docker Desktop and podman machine is the VM's, not the host's.
+
+## Windows (PowerShell)
+
+`kontop.ps1` is the same monitor as a single PowerShell file, with nothing to
+install and no Linux tools: only the `docker` or `podman` command is called.
+
+Requirements:
+
+- Windows 11 with Windows Terminal (other terminals and Windows 10 are not
+  supported)
+- Windows PowerShell 5.1 or PowerShell 7
+- docker or podman (podman is best effort and has not been verified)
+
+Run it from the folder that contains the file:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\kontop.ps1    # Windows PowerShell 5.1
+pwsh -File .\kontop.ps1                                 # PowerShell 7
+```
+
+The execution policy differs from machine to machine, so a bare `.\kontop.ps1`
+may be refused; the commands above work without changing any setting. To start
+it as `.\kontop.ps1`, unblock the downloaded file and allow local scripts:
+
+```powershell
+Unblock-File .\kontop.ps1
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+`Set-ExecutionPolicy` is a **permanent** change for your user account. If a
+Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
+or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
+be allowed by whoever manages the policy.
+
+The environment variables, the keys, the columns and the groups are the same as
+described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the `VAR=value`
+prefix). The differences from the bash version:
+
+- **Built-in viewer.** `L` (logs) and `i` (inspect) open a viewer inside
+  kontop instead of `less`; nothing is written to disk. Keys: `↑` `↓` / `k` `j`
+  one line, `PgUp` `PgDn` / `Space` one page, `g` `G` / `Home` `End` top and
+  bottom, `/` search (`Enter` applies, `ESC` cancels), `n` `N` next / previous
+  match, `q` or `ESC` to go back.
+- **Live logs.** A line that does not end with a newline appears when the
+  line ends.
+
+To run the tests:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\tests\kontop.Tests.ps1
+```
+
+`tests\fixtures\compose.yaml` starts a few containers to try kontop on: run it
+with `-p kontop-a`, and a second copy with `-p kontop-b` and
+`$env:KONTOP_WEB_PORT = '8081'` so the published port does not clash.
 
 ## Notes
 
