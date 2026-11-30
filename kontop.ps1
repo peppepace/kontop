@@ -1263,6 +1263,21 @@ function Get-ShellRefusal([object]$Row, [scriptblock]$Invoker) {
     return ''
 }
 
+# Not "& engine ...": inside a function whose output is captured (exit (Start-Kontop)),
+# & connects the engine to a pipe instead of the console, so the shell never shows up.
+function New-ShellStartInfo([string]$Engine, [string]$Id) {
+    if ($Id -cnotmatch $script:SafeArgumentPattern) { throw "Error: unsafe argument for the engine: $Id" }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $Engine
+    $info.Arguments = 'exec -it ' + $Id + ' sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $false
+    $info.RedirectStandardOutput = $false
+    $info.RedirectStandardError = $false
+    $info.CreateNoWindow = $false
+    return $info
+}
+
 # bash if present, otherwise sh; chosen inside the container with one exec, so leaving
 # with a non-zero code does not open a second shell. The console stays attached to the
 # engine (no redirection), like bash: the screen is cleared and the shell runs in place.
@@ -1276,7 +1291,13 @@ function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
     try {
         [Console]::TreatControlCAsInput = $false
         [Console]::Out.Write($script:Esc + '[2J' + $script:Esc + '[H' + $script:Esc + '[?25h')
-        & $Engine exec -it ([string]$Row.Item.Id) sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = New-ShellStartInfo $Engine ([string]$Row.Item.Id)
+        try {
+            [void]$proc.Start()
+            $proc.WaitForExit()
+        }
+        finally { $proc.Dispose() }
     }
     finally {
         [Console]::TreatControlCAsInput = $true
@@ -1549,10 +1570,12 @@ function New-LineStream([IO.Stream]$Stream) {
     }
 }
 
+# \z, not $: "$" would also accept a trailing newline
+$script:SafeArgumentPattern = '^[A-Za-z0-9_.:/\\=-]+\z'
+
 function Start-LineProcess([string]$FileName, [string[]]$Arguments) {
     foreach ($a in $Arguments) {
-        # \z, not $: "$" would also accept a trailing newline
-        if ($a -cnotmatch '^[A-Za-z0-9_.:/\\=-]+\z') { throw "Error: unsafe argument for the engine: $a" }
+        if ($a -cnotmatch $script:SafeArgumentPattern) { throw "Error: unsafe argument for the engine: $a" }
     }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $FileName

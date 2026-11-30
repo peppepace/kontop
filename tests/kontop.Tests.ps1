@@ -1592,6 +1592,24 @@ Add-Test 'Get-ShellRefusal decides without opening a shell' {
     Assert-Equal '' (Get-ShellRefusal (& $item 'running') $ok) 'ok'
 }
 
+Add-Test 'New-ShellStartInfo keeps the engine on the console' {
+    $info = New-ShellStartInfo 'docker' 'd3a8ab65da5e'
+    Assert-Equal 'docker' $info.FileName 'file name'
+    Assert-Equal 'exec -it d3a8ab65da5e sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"' $info.Arguments 'arguments'
+    Assert-False $info.UseShellExecute 'UseShellExecute'
+    Assert-False $info.RedirectStandardInput 'RedirectStandardInput'
+    Assert-False $info.RedirectStandardOutput 'RedirectStandardOutput'
+    Assert-False $info.RedirectStandardError 'RedirectStandardError'
+}
+
+Add-Test 'New-ShellStartInfo refuses an unsafe id' {
+    foreach ($id in @('abc;rm', 'abc def')) {
+        $threw = $false
+        try { [void](New-ShellStartInfo 'docker' $id) } catch { $threw = $true }
+        Assert-True $threw "unsafe id <$id> must throw"
+    }
+}
+
 Add-Test 'Stop-LineProcess twice does not throw' {
     $h = Start-LineProcess 'cmd.exe' @('/c', 'echo', 'x')
     Stop-LineProcess $h
