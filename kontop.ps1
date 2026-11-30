@@ -1472,6 +1472,11 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
         $index = $V.Top + $y
         $text = ''
         if ($index -lt $Lines.Count) { $text = Get-VisiblePrefix $Lines[$index] $Width }
+        if ($index -eq $V.Match -and $V.Search) {
+            # a colour reset inside the line would end the reverse video, so it is applied again
+            $reverse = $script:Esc + '[7m'
+            $text = $reverse + $script:ColourRegex.Replace($text, '$&' + $reverse) + $script:Reset
+        }
         $rows.Add($text + $script:ClrEol)
     }
     if ($Height -lt 1) { return $rows.ToArray() }
@@ -1480,6 +1485,7 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
     $status = " $Title  line $position/$($Lines.Count)"
     if ($V.Editing) { $status = " /$($V.Edit)" }
     elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
+    elseif ($V.Search -and $V.Match -ge 0) { $status += "  /$($V.Search): match at line $($V.Match + 1)" }
     elseif ($V.Search) { $status += "  /$($V.Search)" }
     $rows.Add($script:Esc + '[7m' + (Format-Fit $status $Width 'l') + $script:Reset)
     return $rows.ToArray()

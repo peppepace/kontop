@@ -1414,6 +1414,44 @@ Add-Test 'Get-ViewerFrame shows name, position, searched text and not found; lin
     Assert-True ($f[3].Contains('/ab')) 'prompt text'
 }
 
+Add-Test 'Get-ViewerFrame draws the match row in reverse video and no other row' {
+    $e = [string][char]27
+    $lines = [string[]]@('one', 'two needle', 'three')
+    $v = New-ViewerState
+    $v.Search = 'needle'
+    $v.Match = 1
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 30 4)
+    Assert-True ($f[1].StartsWith("${e}[7m")) 'match row starts in reverse video'
+    Assert-True ($f[1].EndsWith("${e}[0m${e}[K")) 'reset comes before the clear to end of line'
+    Assert-False ($f[0].Contains("${e}[7m")) 'row above is plain'
+    Assert-False ($f[2].Contains("${e}[7m")) 'row below is plain'
+}
+
+Add-Test 'Get-ViewerFrame keeps the highlight after a colour sequence inside the match row' {
+    $e = [string][char]27
+    $lines = [string[]]@(("a${e}[31mred${e}[0mb needle"), 'other')
+    $v = New-ViewerState
+    $v.Search = 'needle'
+    $v.Match = 0
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 40 3)
+    Assert-True ($f[0].Contains("a${e}[31m${e}[7mred${e}[0m${e}[7mb needle")) 'reverse video re-applied after each colour sequence'
+}
+
+Add-Test 'Get-ViewerFrame status shows the match line only while a match is set' {
+    $lines = [string[]]@('one', 'two needle', 'three')
+    $v = New-ViewerState
+    $v.Search = 'needle'
+    $v.Match = 1
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 60 4)
+    Assert-True ($f[3].Contains('/needle: match at line 2')) 'match line is 1-based'
+    $v.Match = -1
+    $v.Note = 'not found'
+    $f = @(Get-ViewerFrame 'web-1' $lines $v 60 4)
+    Assert-False ($f[3].Contains('match at line')) 'no match line after not found'
+    Assert-True ($f[3].Contains('not found')) 'note kept'
+    Assert-False ($f[0].Contains([string][char]27 + '[7m')) 'no highlight without a match'
+}
+
 Add-Test 'Get-ViewerFrame position never exceeds the line count' {
     $f = @(Get-ViewerFrame 'web-1' ([string[]]@('a', 'b')) (New-ViewerState) 30 10)
     Assert-True ($f[9].Contains('line 2/2')) 'short text'
