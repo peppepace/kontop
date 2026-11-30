@@ -185,13 +185,15 @@ function ConvertTo-PrintableAscii([string]$Text) {
 }
 
 # Last non-empty line of the engine's stderr as printable ASCII, '' if there is none.
-# A record can hold several lines, and a line made only of control characters is empty.
-# Runs in the refresher runspace: no $script: variables.
+# A record can hold several lines. Escape sequences (CSI such as ESC[0m, OSC ending in
+# BEL or ESC\) are removed whole first, so a line made only of them counts as empty
+# instead of leaving residue such as "[0m". Runs in the refresher runspace: no $script: variables.
 function Get-LastErrorLine([string[]]$Lines) {
     $last = ''
     foreach ($record in @($Lines)) {
         foreach ($line in ([string]$record -split '\r?\n')) {
-            $text = ConvertTo-PrintableAscii $line
+            $plain = [regex]::Replace($line, '\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(\x07|\x1B\\)', '')
+            $text = ConvertTo-PrintableAscii $plain
             if ($text -ne '') { $last = $text }
         }
     }
