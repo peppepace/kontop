@@ -146,21 +146,29 @@ Requirements:
 - Windows PowerShell 5.1 or PowerShell 7
 - docker or podman (podman is best effort and has not been verified)
 
-Run it from the folder that contains the file:
+Run it from the folder that contains the file. The execution policy differs
+from machine to machine, and a downloaded file is usually refused by the default
+one, so there are two ways to start it.
+
+**One-off, without changing any setting:**
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\kontop.ps1    # Windows PowerShell 5.1
-pwsh -File .\kontop.ps1                                 # PowerShell 7
+pwsh -ExecutionPolicy Bypass -File .\kontop.ps1          # PowerShell 7
 ```
 
-The execution policy differs from machine to machine, so a bare `.\kontop.ps1`
-may be refused; the commands above work without changing any setting. To start
-it as `.\kontop.ps1`, unblock the downloaded file and allow local scripts:
+`-ExecutionPolicy Bypass` applies only to that run; nothing is saved.
+
+**As `.\kontop.ps1` from an open PowerShell window**, after doing this once:
 
 ```powershell
 Unblock-File .\kontop.ps1
 Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
 ```
+
+`Unblock-File` removes the "downloaded from the internet" mark that Windows puts
+on the file, and `Set-ExecutionPolicy ... RemoteSigned` allows your own and
+unblocked scripts to run.
 
 `Set-ExecutionPolicy` is a **permanent** change for your user account. If a
 Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
@@ -177,17 +185,12 @@ prefix). The differences from the bash version:
   bottom, `/` search (`Enter` applies, `ESC` cancels), `n` `N` next / previous
   match, `q` or `ESC` to go back.
 - **Live logs.** A line that does not end with a newline appears when the
-  line ends.
-
-To run the tests:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File .\tests\kontop.Tests.ps1
-```
-
-`tests\fixtures\compose.yaml` starts a few containers to try kontop on: run it
-with `-p kontop-a`, and a second copy with `-p kontop-b` and
-`$env:KONTOP_WEB_PORT = '8081'` so the published port does not clash.
+  line ends. Lines on stdout and stderr that arrive very close together can
+  appear in a different order than in the bash version, because the two streams
+  are read separately.
+- **`ptop`.** There are no symbolic links to rely on: copy the file to
+  `ptop.ps1` and run that copy; a name starting with `p` prefers podman, as in
+  bash.
 
 ## Notes
 
