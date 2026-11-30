@@ -1452,7 +1452,7 @@ Add-Test 'Start-LineProcess delivers a line and then ends' {
     $h = Start-LineProcess 'cmd.exe' @('/c', 'echo', 'hello')
     $lines = @(Read-AllProcessLines $h 3000)
     Assert-Equal 1 $lines.Count 'line count'
-    Assert-Equal 'hello' $lines[0] 'line'
+    Assert-Equal "hello" (Protect-LogLine $lines[0]) "line"
     Assert-True $h.Ended 'Ended'
 }
 
@@ -1481,8 +1481,8 @@ Add-Test 'Receive-ProcessLine ends only when both streams are done and the proce
     $h = Start-LineProcess 'cmd.exe' @('/c', 'ping', '-n', '30', '127.0.0.1')
     try {
         # streams finished (as after EOF) while the process still runs
-        $h.OutTask = $null
-        $h.ErrTask = $null
+        $h.Out.Done = $true
+        $h.Err.Done = $true
         [void](Receive-ProcessLine $h)
         Assert-False $h.Ended 'Ended with the process alive'
         $h.Process.Kill()
@@ -1499,6 +1499,50 @@ Add-Test 'Start-LineProcess rejects arguments outside the whitelist' {
         try { [void](Start-LineProcess 'cmd.exe' @('/c', $bad)) } catch { $threw = $true }
         Assert-True $threw "argument <$bad> accepted"
     }
+}
+
+Add-Test 'Start-LineProcess rejects a trailing newline' {
+    $threw = $false
+    try { [void](Start-LineProcess 'cmd.exe' @('/c', "abc`n")) } catch { $threw = $true }
+    Assert-True $threw 'argument with a trailing newline accepted'
+}
+
+Add-Test 'Receive-ProcessLine splits on newline only and flushes the last line' {
+    $fixture = Join-Path $PSScriptRoot 'fixtures\cr.txt'
+    $h = Start-LineProcess 'cmd.exe' @('/c', 'type', $fixture)
+    $lines = @(Read-AllProcessLines $h 3000)
+    Assert-Equal 2 $lines.Count 'line count'
+    Assert-Equal "a`rb" $lines[0] 'lone CR stays inside the line'
+    Assert-Equal 'ab' (Protect-LogLine $lines[0]) 'filtered line'
+    Assert-Equal 'tail' $lines[1] 'last line without newline'
+}
+
+# A busy engine must not be shown arbitrarily far in the past: polled every 100 ms
+# like Show-LiveLogs, a 100000-line stream has to be delivered well within 2 s.
+Add-Test 'Receive-ProcessLine keeps up with a flood of lines' {
+    $file = Join-Path ([IO.Path]::GetTempPath()) ('kontop-flood-' + [Guid]::NewGuid().ToString('N') + '.txt')
+    try {
+        $rows = New-Object string[] 100000
+        for ($i = 0; $i -lt $rows.Length; $i++) { $rows[$i] = "line $i some padding text to make it longer 0123456789" }
+        [IO.File]::WriteAllLines($file, $rows)
+        $h = Start-LineProcess 'cmd.exe' @('/c', 'type', $file)
+        $total = 0
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        try {
+            while ($clock.ElapsedMilliseconds -lt 2000 -and -not $h.Ended) {
+                $total += @(Receive-ProcessLine $h).Count
+                Start-Sleep -Milliseconds 100
+            }
+        }
+        finally { Stop-LineProcess $h }
+        Assert-True ($total -ge 20000) "only $total lines in 2 s"
+    }
+    finally { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
+}
+
+Add-Test 'Get-GroupMessage uses the bash label' {
+    Assert-Equal 'log: select a container, not a group' (Get-GroupMessage 'log') 'log'
+    Assert-Equal 'inspect: select a container, not a group' (Get-GroupMessage 'inspect') 'inspect'
 }
 
 Add-Test 'Stop-LineProcess twice does not throw' {

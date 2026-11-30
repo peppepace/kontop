@@ -1100,6 +1100,12 @@ function Show-Help([string]$Self) {
 
 # ---------------- ACTIONS ----------------
 
+# Status message when action $Label (bash labels: kill, rm, pause, log, inspect, shell)
+# is asked on a group row; one place for every caller, like bash sel_container.
+function Get-GroupMessage([string]$Label) {
+    return "${Label}: select a container, not a group"
+}
+
 # What an action on the selected row would do, without doing it: either a Message
 # (not applicable, or nothing to do when empty) or the Prompts to confirm, then
 # Description + Arguments for the engine. Texts are those of the bash version.
@@ -1138,7 +1144,7 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
             return $plan
         }
         $names = @{ kill = 'kill'; remove = 'rm'; pause = 'pause' }
-        $plan.Message = "$($names[$Action]): select a container, not a group"
+        $plan.Message = Get-GroupMessage $names[$Action]
         return $plan
     }
 
@@ -1431,13 +1437,29 @@ function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
 
 # ---------------- LIVE LOGS ----------------
 
-# Child process with stdout and stderr read line by line, without threads or events:
-# one ReadLineAsync() stays pending per stream and Receive-ProcessLine polls it.
-# Arguments are joined with a space, so none may contain anything that would need
-# quoting; the file name is set separately and may contain spaces.
+# Child process with stdout and stderr read in blocks, without threads or events:
+# one ReadAsync() stays pending per stream and Receive-ProcessLine polls it. Lines
+# are split here, on "\n" only, so a lone "\r" stays in the line (Protect-LogLine
+# removes it). Arguments are joined with a space, so none may contain anything that
+# would need quoting; the file name is set separately and may contain spaces.
+function New-LineStream([IO.Stream]$Stream) {
+    $buffer = New-Object byte[] 65536
+    return @{
+        Stream = $Stream
+        Buffer = $buffer
+        Decoder = (New-Object System.Text.UTF8Encoding($false)).GetDecoder()
+        Partial = New-Object System.Text.StringBuilder
+        Text = New-Object System.Text.StringBuilder
+        Chars = New-Object char[] ($buffer.Length + 16)
+        Task = $Stream.ReadAsync($buffer, 0, $buffer.Length)
+        Done = $false
+    }
+}
+
 function Start-LineProcess([string]$FileName, [string[]]$Arguments) {
     foreach ($a in $Arguments) {
-        if ($a -cnotmatch '^[A-Za-z0-9_.:/\\=-]+$') { throw "Error: unsafe argument for the engine: $a" }
+        # \z, not $: "$" would also accept a trailing newline
+        if ($a -cnotmatch '^[A-Za-z0-9_.:/\\=-]+\z') { throw "Error: unsafe argument for the engine: $a" }
     }
     $info = New-Object System.Diagnostics.ProcessStartInfo
     $info.FileName = $FileName
@@ -1456,30 +1478,60 @@ function Start-LineProcess([string]$FileName, [string[]]$Arguments) {
     $proc.StandardInput.Close()
     return @{
         Process = $proc
-        OutReader = $proc.StandardOutput; OutTask = $proc.StandardOutput.ReadLineAsync()
-        ErrReader = $proc.StandardError; ErrTask = $proc.StandardError.ReadLineAsync()
+        Out = (New-LineStream $proc.StandardOutput.BaseStream)
+        Err = (New-LineStream $proc.StandardError.BaseStream)
         Ended = $false
     }
 }
 
-# Completed lines since the last call (stdout, then stderr); reads are re-armed.
-# A stream is finished when its read returns null; Ended also needs the process gone.
+# Completed lines since the last call (stdout, then stderr). When nothing is ready
+# it waits briefly for either stream, so a busy engine is not capped at one buffer
+# per call; the time and line caps keep the key check responsive.
+# A stream is finished when its read returns 0; Ended also needs the process gone.
 function Receive-ProcessLine([hashtable]$Handle) {
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($name in @('Out', 'Err')) {
-        $taskKey = $name + 'Task'
-        $count = 0
-        # the cap keeps one flooded stream from starving the key check
-        while ($null -ne $Handle[$taskKey] -and $Handle[$taskKey].IsCompleted -and $count -lt 2000) {
-            $line = $null
-            try { $line = $Handle[$taskKey].Result } catch { $line = $null }
-            if ($null -eq $line) { $Handle[$taskKey] = $null; break }
-            $lines.Add([string]$line)
-            $count++
-            try { $Handle[$taskKey] = $Handle[$name + 'Reader'].ReadLineAsync() } catch { $Handle[$taskKey] = $null }
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $progress = $true
+    while ($progress -and $clock.ElapsedMilliseconds -lt 50 -and $lines.Count -lt 20000) {
+        $progress = $false
+        foreach ($name in @('Out', 'Err')) {
+            $s = $Handle[$name]
+            if ($s.Done -or -not $s.Task.IsCompleted) { continue }
+            $progress = $true
+            $count = 0
+            try { $count = [int]$s.Task.Result } catch { $count = 0 }
+            if ($count -le 0) {
+                # end of stream: a last line without a newline is still a line
+                if ($s.Partial.Length -gt 0) { $lines.Add($s.Partial.ToString()); [void]$s.Partial.Clear() }
+                $s.Done = $true
+                continue
+            }
+            $decoded = $s.Decoder.GetChars($s.Buffer, 0, $count, $s.Chars, 0)
+            # method calls only: cmdlets such as New-Object cost more than the whole split
+            $parts = $s.Text.Clear().Append($s.Chars, 0, $decoded).ToString().Split([char]10)
+            $last = $parts.Length - 1
+            if ($last -eq 0) { [void]$s.Partial.Append($parts[0]) }
+            else {
+                $lines.Add($s.Partial.ToString() + $parts[0])
+                [void]$s.Partial.Clear()
+                if ($last -gt 1) { $lines.AddRange([string[]]$parts[1..($last - 1)]) }
+                [void]$s.Partial.Append($parts[$last])
+            }
+            try { $s.Task = $s.Stream.ReadAsync($s.Buffer, 0, $s.Buffer.Length) }
+            catch { $s.Done = $true }
+        }
+        if (-not $progress) {
+            $pending = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            foreach ($name in @('Out', 'Err')) { if (-not $Handle[$name].Done) { $pending.Add($Handle[$name].Task) } }
+            if ($pending.Count -gt 0) {
+                $index = -1
+                # a pipe read can finish on another thread at any time: poll with a short timeout
+                try { $index = [System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), 5) } catch { $index = 0 }
+                if ($index -ge 0) { $progress = $true }
+            }
         }
     }
-    if ($null -eq $Handle.OutTask -and $null -eq $Handle.ErrTask -and $Handle.Process.HasExited) { $Handle.Ended = $true }
+    if ($Handle.Out.Done -and $Handle.Err.Done -and $Handle.Process.HasExited) { $Handle.Ended = $true }
     return [string[]]$lines.ToArray()
 }
 
@@ -1675,7 +1727,7 @@ function Start-Kontop {
                         $kind = 'inspect'
                         if ($cmd -eq 'logview') { $label = 'log'; $kind = 'logs' }
                         if ($rows[$S.Selected].Kind -eq 'group') {
-                            $S.Msg = "${label}: select a container, not a group"
+                            $S.Msg = Get-GroupMessage $label
                             $S.MsgTime = [datetime]::Now
                             break
                         }
@@ -1695,7 +1747,7 @@ function Start-Kontop {
                         $rows = @($S.View.Rows)
                         if ($rows.Count -eq 0) { break }
                         if ($rows[$S.Selected].Kind -eq 'group') {
-                            $S.Msg = 'logs: select a container, not a group'
+                            $S.Msg = Get-GroupMessage 'log'
                             $S.MsgTime = [datetime]::Now
                             break
                         }
