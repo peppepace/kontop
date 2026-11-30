@@ -184,6 +184,26 @@ function ConvertTo-PrintableAscii([string]$Text) {
     return $Text -replace '[^\x20-\x7E]', ''
 }
 
+# Last non-empty line of the engine's stderr as printable ASCII, '' if there is none.
+# A record can hold several lines, and a line made only of control characters is empty.
+# Runs in the refresher runspace: no $script: variables.
+function Get-LastErrorLine([string[]]$Lines) {
+    $last = ''
+    foreach ($record in @($Lines)) {
+        foreach ($line in ([string]$record -split '\r?\n')) {
+            $text = ConvertTo-PrintableAscii $line
+            if ($text -ne '') { $last = $text }
+        }
+    }
+    return $last
+}
+
+# Path of the engine program itself: an alias or function with the same name (e.g. from
+# the user's profile) must not run in some places and the real program in others.
+function Resolve-EnginePath([string]$Engine) {
+    return (Get-Command -Name $Engine -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+
 # Filter for log lines shown live. Only colours (ESC[...m) are kept; every other
 # ESC, the C0 controls (tab kept), DEL and the C1 controls are removed (CWE-150).
 # One pass, no replacement text: a removal can never compose a new sequence, and
@@ -325,9 +345,8 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
         if ($r.ExitCode -eq 0) { $psLines = @($r.Out) }
         else {
             # like bash the snapshot is published empty, but the failure stays visible
-            $detail = 'unknown error'
-            $errLines = @($r.Err)
-            if ($errLines.Count -gt 0) { $detail = ConvertTo-PrintableAscii $errLines[$errLines.Count - 1] }
+            $detail = Get-LastErrorLine $r.Err
+            if ($detail -eq '') { $detail = 'unknown error' }
             $psError = "$Engine ps failed: $detail"
         }
 
@@ -361,10 +380,10 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
 # Body of the refresher runspace. Like bash, it starts with a snapshot without
 # stats, so the list shows up at once and the metrics shortly after; a wake asks
 # for that again right away (e.g. after an action), with the previous metrics.
-function Invoke-RefresherLoop([string]$Engine, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake, [int]$IntervalMs) {
+function Invoke-RefresherLoop([string]$Engine, [string]$EnginePath, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake, [int]$IntervalMs) {
     $ErrorActionPreference = 'Stop'
     # created here, not passed in: a scriptblock stays bound to the runspace that created it
-    $invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments }
+    $invoker = { param([string[]]$Arguments) Invoke-Engine $EnginePath $Arguments }
     $force = $true
     while (-not $Shared.Stop) {
         try {
@@ -388,13 +407,14 @@ $script:RefresherFunctions = @(
     'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
-    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii'
+    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine'
 )
 
 # The runspace gets the function definitions as text, so no script file is
 # loaded there (and the execution policy does not apply).
+# Engine is the name (messages, PID field), EnginePath the program that is run.
 # IntervalMs is the pause between rounds (1 s like bash; the tests change it).
-function Start-Refresher([string]$Engine, [int]$IntervalMs = 1000) {
+function Start-Refresher([string]$Engine, [string]$EnginePath, [int]$IntervalMs = 1000) {
     $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
     foreach ($name in $script:RefresherFunctions) {
         $cmd = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
@@ -420,7 +440,7 @@ function Start-Refresher([string]$Engine, [int]$IntervalMs = 1000) {
         $runspace.Open()
         $ps = [PowerShell]::Create()
         $ps.Runspace = $runspace
-        [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('Shared', $shared).AddParameter('Wake', $wake).AddParameter('IntervalMs', $IntervalMs)
+        [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('EnginePath', $EnginePath).AddParameter('Shared', $shared).AddParameter('Wake', $wake).AddParameter('IntervalMs', $IntervalMs)
         $handle = $ps.BeginInvoke()
     }
     catch {
@@ -472,8 +492,9 @@ function Compare-Name([string]$A, [string]$B) {
 # Filtered, grouped and sorted rows plus totals and column widths.
 function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [bool]$Group,
                       [ValidateSet('name', 'cpu', 'mem')][string]$Sort, [bool]$SortRev) {
-    $groupTotal = @{}
-    $groupActive = @{}
+    # case-sensitive like Get-GroupIds: projects differing only by case are separate groups
+    $groupTotal = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+    $groupActive = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     $totalCpu = [double]0
     $totalMem = [double]0
     $nTotal = 0
@@ -518,11 +539,13 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         param($X, $Y)
         if ($Group) {
             $px = $X.Item.Project; $py = $Y.Item.Project
-            if ($px -ne $py) {
-                if ($px -eq '-') { return 1 }
-                if ($py -eq '-') { return -1 }
+            if ($px -cne $py) {
+                if ($px -ceq '-') { return 1 }
+                if ($py -ceq '-') { return -1 }
                 $c = Compare-Name $px $py
-                if ($c -ne 0) { return $c }
+                # Compare-Name ignores case: names differing only by case still need a fixed order
+                if ($c -eq 0) { $c = [string]::CompareOrdinal($px, $py) }
+                return $c
             }
         }
         if ($Sort -eq 'name') {
@@ -543,7 +566,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $prev = $null
     foreach ($k in $kept) {
         $proj = [string]$k.Item.Project
-        if ($Group -and $proj -ne $prev) {
+        if ($Group -and $proj -cne $prev) {
             $rows.Add([pscustomobject]@{
                 Kind = 'group'; Key = "@G:$proj"; Project = $proj
                 Total = [int]$groupTotal[$proj]; Active = [int]$groupActive[$proj]
@@ -626,7 +649,7 @@ function Format-Meter([string]$Label, [double]$Percent, [int]$Width) {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $pf = $Percent.ToString('0.0', $inv)
     if ($pf -notmatch '^[0-9]+\.[0-9]$') { $pf = '0.0' }
-    $p = [Math]::Min(100, [int][Math]::Floor([double]::Parse($pf, $inv)))
+    $p = [int][Math]::Min([double]100, [Math]::Floor([double]::Parse($pf, $inv)))
     $pctLabel = $pf + '%'
     $field = [Math]::Max(1, $Width - $pctLabel.Length - 1)
     $filled = [Math]::Min($field, [int][Math]::Floor($field * $p / 100))
@@ -899,8 +922,7 @@ function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Insta
 
 # Asks the engine for its CPU count: with Docker Desktop or podman machine the
 # containers run in a VM whose count differs from the host's.
-function Get-CoreCount([string]$Engine, [scriptblock]$Invoker) {
-    if ($null -eq $Invoker) { $Invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments } }
+function Get-CoreCount([scriptblock]$Invoker) {
     foreach ($field in @('{{.NCPU}}', '{{.Host.CPUs}}')) {
         $r = & $Invoker @('info', '--format', $field)
         if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
@@ -916,13 +938,9 @@ function Get-CoreCount([string]$Engine, [scriptblock]$Invoker) {
 # The engine must answer BEFORE entering the interface: otherwise only an empty
 # list would show up, with no clue why. Returns '' when ready, else the error text.
 function Test-EngineReady([string]$Engine, [scriptblock]$Invoker) {
-    if ($null -eq $Invoker) { $Invoker = { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments } }
     $r = & $Invoker @('ps', '-q')
     if ($r.ExitCode -eq 0) { return '' }
-    $lines = @((@($r.Err) -join "`n") -split '\r?\n' | Where-Object { $_ -ne '' })
-    $last = ''
-    if ($lines.Count -gt 0) { $last = ConvertTo-PrintableAscii ([string]$lines[$lines.Count - 1]) }
-    return "Error: '$Engine ps' is not responding: $last"
+    return "Error: '$Engine ps' is not responding: $(Get-LastErrorLine $r.Err)"
 }
 
 # ---------------- TERMINAL ----------------
@@ -969,6 +987,12 @@ function Test-InterruptKey([ConsoleKeyInfo]$Key) {
     $ctrl = [bool]($Key.Modifiers -band [ConsoleModifiers]::Control)
     $alt = [bool]($Key.Modifiers -band [ConsoleModifiers]::Alt)
     return ($Key.Key -eq [ConsoleKey]::C -and $ctrl -and -not $alt)
+}
+
+# Waits until a key is available or the time is over (the loops redraw or refresh meanwhile).
+function Wait-KeyOrTimeout([int]$Milliseconds) {
+    $tick = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt $Milliseconds) { Start-Sleep -Milliseconds 10 }
 }
 
 # Like bash move_to: clamped to the rows, and the selection key follows.
@@ -1216,11 +1240,8 @@ function Invoke-EngineAction([string]$Description, [string[]]$Arguments, [script
 
 # "<description>: FAILED - <last error line>", reduced to printable ASCII (CWE-150).
 function Get-EngineFailure([string]$Description, [object]$Result) {
-    $last = ''
-    $lines = @($Result.Err)
-    if ($lines.Count -gt 0) { $last = [string]$lines[$lines.Count - 1] }
-    $text = ConvertTo-PrintableAscii $last
-    if (-not $text) { $text = 'unknown error' }
+    $text = Get-LastErrorLine $Result.Err
+    if ($text -eq '') { $text = 'unknown error' }
     return "${Description}: FAILED $($script:Sym.Dash) $text"
 }
 
@@ -1266,10 +1287,10 @@ function Get-ShellRefusal([object]$Row, [scriptblock]$Invoker) {
 
 # Not "& engine ...": inside a function whose output is captured (exit (Start-Kontop)),
 # & connects the engine to a pipe instead of the console, so the shell never shows up.
-function New-ShellStartInfo([string]$Engine, [string]$Id) {
+function New-ShellStartInfo([string]$EnginePath, [string]$Id) {
     if ($Id -cnotmatch $script:SafeArgumentPattern) { throw "Error: unsafe argument for the engine: $Id" }
     $info = New-Object System.Diagnostics.ProcessStartInfo
-    $info.FileName = $Engine
+    $info.FileName = $EnginePath
     $info.Arguments = 'exec -it ' + $Id + ' sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"'
     $info.UseShellExecute = $false
     $info.RedirectStandardInput = $false
@@ -1282,8 +1303,8 @@ function New-ShellStartInfo([string]$Engine, [string]$Id) {
 # bash if present, otherwise sh; chosen inside the container with one exec, so leaving
 # with a non-zero code does not open a second shell. The console stays attached to the
 # engine (no redirection), like bash: the screen is cleared and the shell runs in place.
-function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
-    $message = Get-ShellRefusal $Row { param([string[]]$Arguments) Invoke-Engine $Engine $Arguments }
+function Enter-ContainerShell([string]$EnginePath, [object]$Row, [hashtable]$S) {
+    $message = Get-ShellRefusal $Row { param([string[]]$Arguments) Invoke-Engine $EnginePath $Arguments }
     if ($message) {
         $S.Msg = $message
         $S.MsgTime = [datetime]::Now
@@ -1293,7 +1314,7 @@ function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
         [Console]::TreatControlCAsInput = $false
         [Console]::Out.Write($script:Esc + '[2J' + $script:Esc + '[H' + $script:Esc + '[?25h')
         $proc = New-Object System.Diagnostics.Process
-        $proc.StartInfo = New-ShellStartInfo $Engine ([string]$Row.Item.Id)
+        $proc.StartInfo = New-ShellStartInfo $EnginePath ([string]$Row.Item.Id)
         try {
             [void]$proc.Start()
             $proc.WaitForExit()
@@ -1310,7 +1331,6 @@ function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
 # Built-in pager for L (logs) and i (inspect), instead of less. The text stays in memory.
 
 $script:ColourSequence = '\x1B\[[0-9;]*m'
-# \G anchors the match at the start index, so there is no Substring per escape
 $script:ColourRegex = New-Object System.Text.RegularExpressions.Regex $script:ColourSequence, 'Compiled'
 $script:SurrogateRegex = New-Object System.Text.RegularExpressions.Regex '[\uD800-\uDFFF]', 'Compiled'
 
@@ -1525,8 +1545,7 @@ function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
             $prev = $frame
             $dirty = $false
         }
-        $tick = [Diagnostics.Stopwatch]::StartNew()
-        while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+        Wait-KeyOrTimeout 100
         while ([Console]::KeyAvailable) {
             $key = [Console]::ReadKey($true)
             # Ctrl+C goes back to the monitor, it does not quit
@@ -1676,16 +1695,15 @@ function Stop-LineProcess([hashtable]$Handle) {
 
 # Live follow (bash action_logs): q or ESC goes back, Ctrl+C too. The caller
 # invalidates its previous frame afterwards.
-function Show-LiveLogs([string]$Engine, [object]$Row) {
+function Show-LiveLogs([string]$EnginePath, [object]$Row) {
     $item = $Row.Item
-    $enginePath = (Get-Command -Name $Engine -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $rule = '-' * 60
     $w = [Console]::Out
     $w.Write($script:Esc + '[2J' + $script:Esc + '[H')
     $w.Write($script:Bold + (Protect-LogLine "Logs of $($item.Name) ($($item.Id)) $($script:Sym.Dash) live follow") + $script:Reset + "`r`n")
     $w.Write($script:Dim + 'q or ESC: back to the monitor   (L from the monitor: logs in a viewer, to scroll and search)' + $script:Reset + "`r`n")
     $w.Write($rule + "`r`n")
-    $handle = Start-LineProcess $enginePath ([string[]]@('logs', '-f', '--tail', '200', [string]$item.Id))
+    $handle = Start-LineProcess $EnginePath ([string[]]@('logs', '-f', '--tail', '200', [string]$item.Id))
     try {
         while ($true) {
             $text = New-Object System.Text.StringBuilder
@@ -1697,8 +1715,7 @@ function Show-LiveLogs([string]$Engine, [object]$Row) {
                 [void][Console]::ReadKey($true)
                 return
             }
-            $tick = [Diagnostics.Stopwatch]::StartNew()
-            while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+            Wait-KeyOrTimeout 100
             while ([Console]::KeyAvailable) {
                 $key = [Console]::ReadKey($true)
                 if (Test-InterruptKey $key) { return }
@@ -1721,6 +1738,8 @@ function Start-Kontop {
         # Application only: the refresher runspace would not see aliases or functions
         $installed = @($names | Where-Object { $null -ne (Get-Command -Name $_ -CommandType Application -ErrorAction SilentlyContinue) })
         $engine = Select-Engine ([string]$env:CONTAINER_ENGINE) $PSCommandPath ([string[]]$installed)
+        # every engine call uses this path: the name is only for what the user reads
+        $enginePath = Resolve-EnginePath $engine
     }
     catch {
         [Console]::Error.WriteLine($_.Exception.Message)
@@ -1730,12 +1749,13 @@ function Start-Kontop {
         [Console]::Error.WriteLine('Error: an interactive terminal is required.')
         return 1
     }
-    $notReady = Test-EngineReady $engine
+    $invoker = { param([string[]]$Arguments) Invoke-Engine $enginePath $Arguments }
+    $notReady = Test-EngineReady $engine $invoker
     if ($notReady) {
         [Console]::Error.WriteLine($notReady)
         return 1
     }
-    $cores = Get-CoreCount $engine
+    $cores = Get-CoreCount $invoker
 
     $S = @{
         Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores
@@ -1749,7 +1769,7 @@ function Start-Kontop {
     $refresher = $null
     try {
         $saved = Enter-Tui
-        $refresher = Start-Refresher $engine
+        $refresher = Start-Refresher $engine $enginePath
         $shared = $refresher.Shared
         # at most ~1 s, so the list is already filled at the first draw
         $wait = [Diagnostics.Stopwatch]::StartNew()
@@ -1804,8 +1824,7 @@ function Start-Kontop {
             }
 
             # up to 100 ms for a key, then every queued key before the next draw (keys held down)
-            $tick = [Diagnostics.Stopwatch]::StartNew()
-            while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt 100) { Start-Sleep -Milliseconds 10 }
+            Wait-KeyOrTimeout 100
             while ([Console]::KeyAvailable) {
                 $cmd = Invoke-KeyCommand $S ([Console]::ReadKey($true))
                 $redraw = $true
@@ -1836,7 +1855,7 @@ function Start-Kontop {
                         }
                         if ($confirmed) {
                             Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
-                            $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
+                            $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments $invoker
                             $S.MsgTime = [datetime]::Now
                             # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
                             Request-Refresh $refresher
@@ -1857,7 +1876,7 @@ function Start-Kontop {
                         }
                         $item = $rows[$S.Selected].Item
                         Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
-                        $source = Get-ViewerSource $kind ([string]$item.Id) { param([string[]]$Arguments) Invoke-Engine $engine $Arguments }
+                        $source = Get-ViewerSource $kind ([string]$item.Id) $invoker
                         if ($source.Message) {
                             $S.Msg = $source.Message
                             $S.MsgTime = [datetime]::Now
@@ -1874,7 +1893,7 @@ function Start-Kontop {
                             $S.MsgTime = [datetime]::Now
                             break
                         }
-                        try { Show-LiveLogs $engine $rows[$S.Selected] }
+                        try { Show-LiveLogs $enginePath $rows[$S.Selected] }
                         catch {
                             $S.Msg = Get-EngineFailure 'logs' ([pscustomobject]@{ Err = @($_.Exception.Message) })
                             $S.MsgTime = [datetime]::Now
@@ -1885,17 +1904,13 @@ function Start-Kontop {
                     'shell' {
                         $rows = @($S.View.Rows)
                         if ($rows.Count -eq 0) { break }
-                        try { Enter-ContainerShell $engine $rows[$S.Selected] $S }
+                        try { Enter-ContainerShell $enginePath $rows[$S.Selected] $S }
                         catch {
                             $S.Msg = Get-EngineFailure 'shell' ([pscustomobject]@{ Err = @($_.Exception.Message) })
                             $S.MsgTime = [datetime]::Now
                         }
                         # the shell used the whole screen
                         $prev = @()
-                    }
-                    default {
-                        $S.Msg = "${cmd}: not implemented yet"
-                        $S.MsgTime = [datetime]::Now
                     }
                 }
             }
