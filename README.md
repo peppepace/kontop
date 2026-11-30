@@ -11,17 +11,18 @@ script: bash for Linux and macOS, PowerShell for Windows. It works with
 
 Tools like lazydocker, ctop, oxker and podman-tui are excellent, but each is a
 binary to download and install, or needs a language runtime. This one is a
-**single bash file with nothing to install**:
+**single file with nothing to install** (bash, or PowerShell on Windows):
 
 - **Runs where you cannot install anything.** Copy one file to a server, a
-  jump host or a locked-down machine and run it. All it needs is bash 3.2 and
-  the tools already there (`awk`, `sed`, `sort`, `tput`).
+  jump host or a locked-down machine and run it. The bash version needs only
+  bash 3.2 and the tools already there (`awk`, `sed`, `sort`, `tput`); the
+  PowerShell version needs only PowerShell.
 - **No daemon socket, no API client.** It only calls the `docker` or `podman`
   command line, so it works with whatever context, remote host and permissions
   your CLI already has.
 - **One script for both engines.** The same file drives docker and podman.
-- **Readable and hackable.** It is plain shell: you can read it before running
-  it and adapt it in minutes.
+- **Readable and hackable.** It is a plain script: you can read it before
+  running it and adapt it in minutes.
 
 ## Features
 
@@ -192,13 +193,14 @@ with `-p kontop-a`, and a second copy with `-p kontop-b` and
 
 - **Logs and escape sequences.** Live logs are filtered before reaching the
   terminal: colours are kept, every other escape sequence or control character
-  is removed, so log content cannot alter the terminal. `less` is run with `-R`
-  for the same reason.
+  is removed, so log content cannot alter the terminal. The bash version runs
+  `less` with `-R` for the same reason; the PowerShell viewer applies the same
+  filter.
 - **Inspect** shows the container's configuration, including its environment
   variables, which may contain secrets. Nothing is written to disk.
-- **Temporary files.** The monitor keeps a small snapshot file in a private
-  directory (mode 0700, created with `mktemp -d`) under `$XDG_RUNTIME_DIR` or
-  `$TMPDIR`, and removes it on exit.
+- **Temporary files.** The PowerShell version writes none. The bash version
+  keeps a small snapshot file in a private directory (mode 0700, created with
+  `mktemp -d`) under `$XDG_RUNTIME_DIR` or `$TMPDIR`, and removes it on exit.
 - **bash 3.2.** The screen is refreshed once per second instead of ten times
   per second, and the filter accepts ASCII characters only.
 
