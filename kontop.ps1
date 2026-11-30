@@ -959,7 +959,10 @@ function Exit-Tui([hashtable]$Saved) {
 
 function Test-InterruptKey([ConsoleKeyInfo]$Key) {
     if ($Key.KeyChar -eq [char]3) { return $true }
-    return ($Key.Key -eq [ConsoleKey]::C -and ($Key.Modifiers -band [ConsoleModifiers]::Control))
+    # AltGr arrives as Ctrl+Alt: AltGr+C types a character on some layouts (Polish U+0107)
+    $ctrl = [bool]($Key.Modifiers -band [ConsoleModifiers]::Control)
+    $alt = [bool]($Key.Modifiers -band [ConsoleModifiers]::Alt)
+    return ($Key.Key -eq [ConsoleKey]::C -and $ctrl -and -not $alt)
 }
 
 # Like bash move_to: clamped to the rows, and the selection key follows.
@@ -1214,8 +1217,9 @@ function Start-Kontop {
     }
     catch { $failure = $_ }
     finally {
-        Stop-Refresher $refresher
+        # terminal first, like bash: stopping the refresher can wait for an engine round (1-2 s)
         Exit-Tui $saved
+        Stop-Refresher $refresher
     }
     if ($null -ne $failure) {
         # written after the restore, so it lands on the normal screen

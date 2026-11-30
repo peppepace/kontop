@@ -983,8 +983,8 @@ function New-KeyState([int]$Rows) {
     }
 }
 
-function New-Key([ConsoleKey]$Key, [char]$Char = [char]0, [switch]$Shift, [switch]$Ctrl) {
-    return [ConsoleKeyInfo]::new($Char, $Key, $Shift.IsPresent, $false, $Ctrl.IsPresent)
+function New-Key([ConsoleKey]$Key, [char]$Char = [char]0, [switch]$Shift, [switch]$Ctrl, [switch]$Alt) {
+    return [ConsoleKeyInfo]::new($Char, $Key, $Shift.IsPresent, $Alt.IsPresent, $Ctrl.IsPresent)
 }
 
 function New-CharKey([char]$Char) {
@@ -1100,6 +1100,17 @@ Add-Test 'Invoke-KeyCommand returns the commands' {
     $S.FilterEdit = $true
     Assert-Equal 'interrupt' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) ([char]3) -Ctrl)) 'Ctrl+C while editing'
     Assert-Equal '' (Invoke-KeyCommand $S (New-CharKey 'q')) 'q is text while editing'
+}
+
+Add-Test 'Invoke-KeyCommand: AltGr+C (Ctrl+Alt) is a character, not an interrupt' {
+    # e.g. the Polish layout types U+0107 with AltGr+C
+    $c = [char]0x0107
+    $S = New-KeyState 3
+    Assert-Equal '' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) $c -Ctrl -Alt)) 'outside editing'
+    $S.FilterEdit = $true
+    Assert-Equal '' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) $c -Ctrl -Alt)) 'while editing'
+    Assert-Equal ([string]$c) $S.Filter 'appended'
+    Assert-Equal 'interrupt' (Invoke-KeyCommand $S (New-Key ([ConsoleKey]::C) ([char]0) -Ctrl)) 'Ctrl+C without char 3'
 }
 
 Add-Test 'Exit-Tui does nothing when already done' {
