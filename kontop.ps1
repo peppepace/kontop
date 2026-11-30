@@ -513,6 +513,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $imageWidth = [Math]::Min(28, [Math]::Max(5, $maxImage))
 
     # Total order (the Id breaks the last ties), so the unstable List.Sort is deterministic.
+    # No GetNewClosure: it would only see global functions, breaking `.\kontop.ps1`.
     $cmp = {
         param($X, $Y)
         if ($Group) {
@@ -535,7 +536,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         }
         if ($c -ne 0) { return $c }
         return [string]::CompareOrdinal($X.Item.Id, $Y.Item.Id)
-    }.GetNewClosure()
+    }
     $kept.Sort([Comparison[object]]$cmp)
 
     $rows = New-Object System.Collections.Generic.List[object]
