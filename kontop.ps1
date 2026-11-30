@@ -228,11 +228,15 @@ function Invoke-Engine([string]$Engine, [string[]]$Arguments) {
     $code = $LASTEXITCODE
     $out = New-Object System.Collections.Generic.List[string]
     $err = New-Object System.Collections.Generic.List[string]
+    $all = New-Object System.Collections.Generic.List[string]
     foreach ($item in $items) {
-        if ($item -is [System.Management.Automation.ErrorRecord]) { $err.Add($item.ToString()) }
-        else { $out.Add([string]$item) }
+        $text = [string]$item
+        if ($item -is [System.Management.Automation.ErrorRecord]) { $err.Add($item.ToString()); $text = $item.ToString() }
+        else { $out.Add($text) }
+        $all.Add($text)
     }
-    return [pscustomobject]@{ ExitCode = [int]$code; Out = $out.ToArray(); Err = $err.ToArray() }
+    # All keeps both streams in the order they arrived, like 2>&1 in a shell
+    return [pscustomobject]@{ ExitCode = [int]$code; Out = $out.ToArray(); Err = $err.ToArray(); All = $all.ToArray() }
 }
 
 # ---------------- SNAPSHOT ----------------
@@ -1270,6 +1274,9 @@ function Enter-ContainerShell([string]$Engine, [object]$Row, [hashtable]$S) {
 # Built-in pager for L (logs) and i (inspect), instead of less. The text stays in memory.
 
 $script:ColourSequence = '\x1B\[[0-9;]*m'
+# \G anchors the match at the start index, so there is no Substring per escape
+$script:ColourRegex = New-Object System.Text.RegularExpressions.Regex $script:ColourSequence, 'Compiled'
+$script:SurrogateRegex = New-Object System.Text.RegularExpressions.Regex '[\uD800-\uDFFF]', 'Compiled'
 
 # First line that contains Text (case-insensitive), starting after From in the given
 # direction and wrapping around; -1 if there is none. Colour sequences are not text.
@@ -1287,31 +1294,66 @@ function Find-ViewerMatch([string[]]$Lines, [string]$Text, [int]$From, [Validate
 
 # Cuts a line to Width visible characters. Colour sequences take no width and are
 # never cut in half; a line with colours ends with a reset, so a colour left open
-# does not leak into the next row.
+# does not leak into the next row. Runs of text are copied whole: a per-character
+# loop is slow on PowerShell 7.
 function Get-VisiblePrefix([string]$Line, [int]$Width) {
     $sb = New-Object System.Text.StringBuilder
     $visible = 0
+    $pos = 0
     $hasColour = $false
-    $i = 0
-    while ($i -lt $Line.Length) {
-        if ($Line[$i] -eq [char]27) {
-            $m = [regex]::Match($Line.Substring($i), '^' + $script:ColourSequence)
-            if ($m.Success) {
-                [void]$sb.Append($m.Value)
-                $hasColour = $true
-                $i += $m.Length
-                continue
+    # function calls are costly in PowerShell: the common case (no surrogate pair) stays inline
+    $hasPair = $script:SurrogateRegex.IsMatch($Line)
+    $found = $script:ColourRegex.Matches($Line)
+    $count = $found.Count
+    for ($k = 0; $k -le $count; $k++) {
+        $end = $Line.Length
+        $m = $null
+        if ($k -lt $count) { $m = $found[$k]; $end = $m.Index }
+        $len = $end - $pos
+        if ($len -gt 0) {
+            $room = $Width - $visible
+            if ($room -le 0) { break }
+            if ($hasPair) {
+                $take = Get-RunLength $Line $pos $len $room
+                $chars = $take.Chars
+                $visible += $take.Visible
             }
+            else {
+                $chars = [Math]::Min($len, $room)
+                $visible += $chars
+            }
+            [void]$sb.Append($Line.Substring($pos, $chars))
+            if ($chars -lt $len) { break }
         }
-        if ($visible -ge $Width) { break }
-        $take = 1
-        if ([char]::IsHighSurrogate($Line[$i]) -and $i + 1 -lt $Line.Length -and [char]::IsLowSurrogate($Line[$i + 1])) { $take = 2 }
-        [void]$sb.Append($Line, $i, $take)
-        $visible++
-        $i += $take
+        if ($m) {
+            [void]$sb.Append($m.Value)
+            $hasColour = $true
+            $pos = $end + $m.Length
+        }
     }
     if ($hasColour) { [void]$sb.Append($script:Reset) }
     return $sb.ToString()
+}
+
+# How much of Line[Start .. Start+Count) fits in Room visible characters; a surrogate
+# pair is one character and is never split.
+function Get-RunLength([string]$Line, [int]$Start, [int]$Count, [int]$Room) {
+    if ($Room -le 0) { return @{ Chars = 0; Visible = 0 } }
+    $take = [Math]::Min($Count, $Room)
+    $pair = $script:SurrogateRegex.Match($Line, $Start)
+    if (-not $pair.Success -or $pair.Index -ge $Start + $take) {
+        return @{ Chars = $take; Visible = $take }
+    }
+    $i = $Start
+    $end = $Start + $Count
+    $visible = 0
+    while ($i -lt $end -and $visible -lt $Room) {
+        $step = 1
+        if ([char]::IsHighSurrogate($Line[$i]) -and $i + 1 -lt $end -and [char]::IsLowSurrogate($Line[$i + 1])) { $step = 2 }
+        $i += $step
+        $visible++
+    }
+    return @{ Chars = $i - $Start; Visible = $visible }
 }
 
 function Move-ViewerMatch([hashtable]$V, [string[]]$Lines, [int]$From, [int]$Direction, [int]$Body) {
@@ -1453,8 +1495,8 @@ function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
     }
 }
 
-# Logs: stdout first, then stderr (the engine's two streams cannot be interleaved
-# once captured separately); inspect: stdout. Returns the lines, or a failure message.
+# Logs: both streams in arrival order, like the bash `2>&1`; inspect: the same. Returns
+# the lines, or a failure message.
 function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
     $arguments = [string[]]@('inspect', $Id)
     $description = 'inspect'
@@ -1463,9 +1505,9 @@ function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
         $description = 'logs'
     }
     try { $r = & $Invoker $arguments }
-    catch { $r = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @([string]$_.Exception.Message) } }
+    catch { $r = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @([string]$_.Exception.Message); All = @([string]$_.Exception.Message) } }
     $lines = New-Object System.Collections.Generic.List[string]
-    foreach ($l in @($r.Out) + @($r.Err)) { $lines.Add((Protect-LogLine ([string]$l))) }
+    foreach ($l in @($r.All)) { $lines.Add((Protect-LogLine ([string]$l))) }
     if ($r.ExitCode -ne 0 -and @($r.Out).Count -eq 0) {
         return [pscustomobject]@{ Lines = [string[]]@(); Message = (Get-EngineFailure $description $r) }
     }

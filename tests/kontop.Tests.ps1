@@ -1305,6 +1305,14 @@ Add-Test 'Get-VisiblePrefix does not split a surrogate pair' {
     Assert-Equal "a$pair" (Get-VisiblePrefix "a${pair}b" 2) 'pair counts as one character'
 }
 
+Add-Test 'Get-VisiblePrefix counts pairs and lone escapes across coloured runs' {
+    $e = [string][char]27
+    $pair = [string][char]0xD83D + [string][char]0xDE00
+    Assert-Equal "${e}[31m${pair}${pair}${e}[0m${pair}${e}[0m" (Get-VisiblePrefix "${e}[31m${pair}${pair}${e}[0m${pair}${pair}" 3) 'pairs after a sequence'
+    Assert-Equal "a${e}b" (Get-VisiblePrefix "a${e}bc" 3) 'a lone escape is one visible character'
+    Assert-Equal "${e}[31ma${e}[0m${e}[0m" (Get-VisiblePrefix "${e}[31ma${e}[0mbcd" 1) 'sequence right after the cut is kept'
+}
+
 Add-Test 'Invoke-ViewerKey moves by line, page, start and end and clamps' {
     $lines = [string[]](1..50 | ForEach-Object { "line $_" })
     $v = New-ViewerState
@@ -1412,17 +1420,24 @@ Add-Test 'Get-ViewerFrame with no lines shows line 0/0' {
 Add-Test 'Get-ViewerSource builds the engine call, filters lines, and reports failures' {
     $e = [string][char]27
     $script:seen = @()
-    $ok = { param([string[]]$Arguments) $script:seen = $Arguments; [pscustomobject]@{ ExitCode = 0; Out = @("o1${e}[31m", "o2${e}[2J"); Err = @('e1') } }
+    $ok = { param([string[]]$Arguments) $script:seen = $Arguments; [pscustomobject]@{ ExitCode = 0; Out = @("o1${e}[31m", "o2${e}[2J"); Err = @('e1'); All = @("o1${e}[31m", 'e1', "o2${e}[2J") } }
     $s = Get-ViewerSource 'logs' 'abc' $ok
     Assert-Equal 'logs --tail 1000 abc' ($script:seen -join ' ') 'logs arguments'
     Assert-Equal '' $s.Message 'no message'
-    Assert-Equal "o1${e}[31m|o2[2J|e1" ($s.Lines -join '|') 'stdout then stderr, filtered'
+    Assert-Equal "o1${e}[31m|e1|o2[2J" ($s.Lines -join '|') 'streams in arrival order, filtered'
     [void](Get-ViewerSource 'inspect' 'abc' $ok)
     Assert-Equal 'inspect abc' ($script:seen -join ' ') 'inspect arguments'
     $fail = { param([string[]]$Arguments) [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @('Error: No such container: abc') } }
     $f = Get-ViewerSource 'logs' 'abc' $fail
     Assert-Equal 0 $f.Lines.Count 'no lines on failure'
     Assert-Equal "logs: FAILED $([char]0x2014) Error: No such container: abc" $f.Message 'failure message'
+}
+
+Add-Test 'Invoke-Engine All keeps stdout and stderr in arrival order' {
+    $r = Invoke-Engine 'cmd' @('/c', 'echo o1& echo e1 1>&2& echo o2& echo e2 1>&2')
+    Assert-Equal 'o1|e1|o2|e2' ((@($r.All) | ForEach-Object { $_.Trim() }) -join '|') 'merged'
+    Assert-Equal 'o1|o2' ((@($r.Out) | ForEach-Object { $_.Trim() }) -join '|') 'Out unchanged'
+    Assert-Equal 'e1|e2' ((@($r.Err) | ForEach-Object { $_.Trim() }) -join '|') 'Err unchanged'
 }
 
 Add-Test 'Get-EngineFailure reduces the last error line to printable ASCII' {
