@@ -1,8 +1,9 @@
 # kontop
 
 An interactive, htop-style monitor for your containers, written as a single
-bash script. It works with **docker** and **podman**, on Linux and macOS, and
-runs on the stock macOS bash (3.2) with no extra packages.
+script: bash for Linux and macOS, PowerShell for Windows. It works with
+**docker** and **podman**, and the bash version runs on the stock macOS bash
+(3.2) with no extra packages.
 
 ![kontop showing containers grouped by compose project](docs/screenshot.png)
 
@@ -10,17 +11,18 @@ runs on the stock macOS bash (3.2) with no extra packages.
 
 Tools like lazydocker, ctop, oxker and podman-tui are excellent, but each is a
 binary to download and install, or needs a language runtime. This one is a
-**single bash file with nothing to install**:
+**single file with nothing to install** (bash, or PowerShell on Windows):
 
 - **Runs where you cannot install anything.** Copy one file to a server, a
-  jump host or a locked-down machine and run it. All it needs is bash 3.2 and
-  the tools already there (`awk`, `sed`, `sort`, `tput`).
+  jump host or a locked-down machine and run it. The bash version needs only
+  bash 3.2 and the tools already there (`awk`, `sed`, `sort`, `tput`); the
+  PowerShell version needs only PowerShell.
 - **No daemon socket, no API client.** It only calls the `docker` or `podman`
   command line, so it works with whatever context, remote host and permissions
   your CLI already has.
 - **One script for both engines.** The same file drives docker and podman.
-- **Readable and hackable.** It is plain shell: you can read it before running
-  it and adapt it in minutes.
+- **Readable and hackable.** It is a plain script: you can read it before
+  running it and adapt it in minutes.
 
 ## Features
 
@@ -38,6 +40,8 @@ binary to download and install, or needs a language runtime. This one is a
 - Flicker-free: only the lines that changed are redrawn.
 
 ## Requirements
+
+On Linux and macOS (for Windows, see [Windows (PowerShell)](#windows-powershell)):
 
 - bash 3.2 or later
 - docker or podman
@@ -130,17 +134,76 @@ The first five are always shown; the others appear as the terminal gets wider.
 - The CPU meter is scaled on the number of CPUs reported by the engine, which
   on Docker Desktop and podman machine is the VM's, not the host's.
 
+## Windows (PowerShell)
+
+`kontop.ps1` is the same monitor as a single PowerShell file, with nothing to
+install and no Linux tools: only the `docker` or `podman` command is called.
+
+Requirements:
+
+- Windows 11 with Windows Terminal (other terminals and Windows 10 are not
+  supported)
+- Windows PowerShell 5.1 or PowerShell 7
+- docker or podman (podman is best effort and has not been verified)
+
+Run it from the folder that contains the file. The execution policy differs
+from machine to machine, and a downloaded file is usually refused by the default
+one, so there are two ways to start it.
+
+**One-off, without changing any setting:**
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\kontop.ps1    # Windows PowerShell 5.1
+pwsh -ExecutionPolicy Bypass -File .\kontop.ps1          # PowerShell 7
+```
+
+`-ExecutionPolicy Bypass` applies only to that run; nothing is saved.
+
+**As `.\kontop.ps1` from an open PowerShell window**, after doing this once:
+
+```powershell
+Unblock-File .\kontop.ps1
+Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+```
+
+`Unblock-File` removes the "downloaded from the internet" mark that Windows puts
+on the file, and `Set-ExecutionPolicy ... RemoteSigned` allows your own and
+unblocked scripts to run.
+
+`Set-ExecutionPolicy` is a **permanent** change for your user account. If a
+Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
+or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
+be allowed by whoever manages the policy.
+
+The environment variables, the keys, the columns and the groups are the same as
+described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the `VAR=value`
+prefix). The differences from the bash version:
+
+- **Built-in viewer.** `L` (logs) and `i` (inspect) open a viewer inside
+  kontop instead of `less`; nothing is written to disk. Keys: `↑` `↓` / `k` `j`
+  one line, `PgUp` `PgDn` / `Space` one page, `g` `G` / `Home` `End` top and
+  bottom, `/` search (`Enter` applies, `ESC` cancels), `n` `N` next / previous
+  match, `q` or `ESC` to go back.
+- **Live logs.** A line that does not end with a newline appears when the
+  line ends. Lines on stdout and stderr that arrive very close together can
+  appear in a different order than in the bash version, because the two streams
+  are read separately.
+- **`ptop`.** There are no symbolic links to rely on: copy the file to
+  `ptop.ps1` and run that copy; a name starting with `p` prefers podman, as in
+  bash.
+
 ## Notes
 
 - **Logs and escape sequences.** Live logs are filtered before reaching the
   terminal: colours are kept, every other escape sequence or control character
-  is removed, so log content cannot alter the terminal. `less` is run with `-R`
-  for the same reason.
+  is removed, so log content cannot alter the terminal. The bash version runs
+  `less` with `-R` for the same reason; the PowerShell viewer applies the same
+  filter.
 - **Inspect** shows the container's configuration, including its environment
   variables, which may contain secrets. Nothing is written to disk.
-- **Temporary files.** The monitor keeps a small snapshot file in a private
-  directory (mode 0700, created with `mktemp -d`) under `$XDG_RUNTIME_DIR` or
-  `$TMPDIR`, and removes it on exit.
+- **Temporary files.** The PowerShell version writes none. The bash version
+  keeps a small snapshot file in a private directory (mode 0700, created with
+  `mktemp -d`) under `$XDG_RUNTIME_DIR` or `$TMPDIR`, and removes it on exit.
 - **bash 3.2.** The screen is refreshed once per second instead of ten times
   per second, and the filter accepts ASCII characters only.
 

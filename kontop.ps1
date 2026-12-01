@@ -1,0 +1,1937 @@
+#
+# kontop.ps1 - interactive container monitor, htop style, for docker and podman.
+# PowerShell port of kontop (Windows PowerShell 5.1 and PowerShell 7).
+#
+# Copyright (c) 2026 Giuseppe Pace - MIT License (see LICENSE).
+# Written with the assistance of Claude (Anthropic).
+#
+# This file must stay pure ASCII: Windows PowerShell 5.1 reads scripts without
+# a BOM as ANSI, so non-ASCII symbols are built from code points below.
+
+$script:Sym = @{
+    Up       = [string][char]0x25B2
+    Down     = [string][char]0x25BC
+    Group    = [string][char]0x25BE
+    Arrow    = [string][char]0x2192
+    Dash     = [string][char]0x2014
+    Ellipsis = [string][char]0x2026
+    KeyUp    = [string][char]0x2191
+    KeyDown  = [string][char]0x2193
+}
+
+# ---------------- UTILITIES ----------------
+
+# "12,34%" -> 12.34; any non-numeric value (e.g. "-") -> 0.
+function ConvertTo-Number([string]$Text) {
+    $v = ($Text -replace ',', '.') -replace '[^0-9.]', ''
+    $n = 0.0
+    $ok = [double]::TryParse($v, [Globalization.NumberStyles]::Float,
+        [Globalization.CultureInfo]::InvariantCulture, [ref]$n)
+    # "." or "1.2.3" do not parse: treated like any other non-numeric value
+    if (-not $ok) { return [double]0 }
+    return $n
+}
+
+# Truncates or pads Text to exactly Width characters.
+function Format-Fit([string]$Text, [int]$Width, [ValidateSet('l', 'r')][string]$Align) {
+    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    if ($Align -eq 'r') { return $Text.PadLeft($Width) }
+    return $Text.PadRight($Width)
+}
+
+# ---------------- ENGINE FIELDS ----------------
+# These parsers also run in the refresher runspace: they must not read $script: variables.
+
+# Normalises the state to a single lowercase word. It covers both the docker
+# values ("running", "exited", ...) and the podman variants ("stopped", or a
+# Status-like string such as "Up 5 minutes").
+function Get-NormalizedState([string]$State) {
+    $s = ($State -split ' ', 2)[0]
+    if ($s -eq '') { return '-' }
+    switch -Regex ($s) {
+        '^(up|running)$' { return 'running' }
+        '^(stopped|exited)$' { return 'exited' }
+        '^(configured|initialized|created)$' { return 'created' }
+        '^paused$' { return 'paused' }
+        '^restarting$' { return 'restarting' }
+        '^removing$' { return 'removing' }
+        '^stopping$' { return 'stopping' }
+        '^dead$' { return 'dead' }
+    }
+    return $s
+}
+
+function Test-ActiveState([string]$State) {
+    return ($State -ceq 'running' -or $State -ceq 'restarting' -or $State -ceq 'paused' -or $State -ceq 'stopping')
+}
+
+# Health from the Status string of 'ps' (docker: "(health: starting)", podman:
+# "(starting)"). Only meaningful for running containers.
+function Get-HealthStatus([string]$State, [string]$Status) {
+    if ($State -cne 'running') { return '-' }
+    if ($Status.Contains('(healthy)')) { return 'healthy' }
+    if ($Status.Contains('(unhealthy)')) { return 'unhealthy' }
+    if ($Status.Contains('(health: starting)') -or $Status.Contains('(starting)')) { return 'starting' }
+    return '-'
+}
+
+# "Up 5 minutes (healthy)" -> "5m", "Up About an hour" -> "1h"; '-' when not up.
+function Format-Uptime([string]$Status) {
+    if (-not $Status.StartsWith('Up ', [StringComparison]::Ordinal)) { return '-' }
+    $s = $Status.Substring(3)
+    $cut = $s.IndexOf(' (', [StringComparison]::Ordinal)
+    if ($cut -ge 0) { $s = $s.Substring(0, $cut) }
+    switch -CaseSensitive ($s) {
+        'Less than a second' { return '<1s' }
+        'About a minute' { return '1m' }
+        'About an hour' { return '1h' }
+    }
+    $n = $s
+    $u = $s
+    $space = $s.IndexOf(' ', [StringComparison]::Ordinal)
+    if ($space -ge 0) {
+        $n = $s.Substring(0, $space)
+        $u = $s.Substring($space + 1)
+    }
+    if ($n -match '^[0-9]+$') {
+        if ($u.StartsWith('second', [StringComparison]::Ordinal)) { return "${n}s" }
+        if ($u.StartsWith('minute', [StringComparison]::Ordinal)) { return "${n}m" }
+        if ($u.StartsWith('hour', [StringComparison]::Ordinal)) { return "${n}h" }
+        if ($u.StartsWith('day', [StringComparison]::Ordinal)) { return "${n}d" }
+        if ($u.StartsWith('week', [StringComparison]::Ordinal)) { return "${n}w" }
+        if ($u.StartsWith('month', [StringComparison]::Ordinal)) { return "${n}mo" }
+        if ($u.StartsWith('year', [StringComparison]::Ordinal)) { return "${n}y" }
+    }
+    $r = $s.Replace(' ', '')
+    if ($r -eq '') { return '-' }
+    return $r
+}
+
+# Short image name, no digest and no registry/path:
+# "quay.io/keycloak/keycloak:26.6.3" -> "keycloak:26.6.3".
+function Format-Image([string]$Image) {
+    $i = $Image
+    if ($i.StartsWith('sha256:', [StringComparison]::Ordinal)) {
+        $i = $i.Substring(7)
+        if ($i.Length -gt 12) { $i = $i.Substring(0, 12) }
+    }
+    else {
+        $at = $i.LastIndexOf('@')
+        if ($at -ge 0) { $i = $i.Substring(0, $at) }
+        $i = $i.Substring($i.LastIndexOf('/') + 1)
+    }
+    if ($i -eq '') { return '-' }
+    return $i
+}
+
+# Reduces the Ports field of 'ps' to the ports published on the host, compact:
+# "0.0.0.0:8443->8443/tcp, :::8443->8443/tcp, 9000/tcp" -> "8443".
+# Address omitted when it means "all interfaces"; "->port" only if the container
+# port differs; "/proto" only if not tcp; no duplicates (IPv4 and IPv6).
+function Format-Ports([string]$Ports) {
+    if ($Ports -eq '') { return '-' }
+    # built locally: this runs in the refresher runspace, which has no script-scope $Sym
+    $arrow = [string][char]0x2192
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $Ports.Split(',')) {
+        $e = $raw.Replace(' ', '')
+        $sep = $e.IndexOf('->', [StringComparison]::Ordinal)
+        if ($sep -lt 0) { continue }
+        $hostPart = $e.Substring(0, $sep)
+        $cont = $e.Substring($e.LastIndexOf('->', [StringComparison]::Ordinal) + 2)
+        $proto = 'tcp'
+        $cport = $cont
+        $slash = $cont.IndexOf('/')
+        if ($slash -ge 0) {
+            $cport = $cont.Substring(0, $slash)
+            $proto = $cont.Substring($cont.LastIndexOf('/') + 1)
+        }
+        $hport = $hostPart
+        $hip = ''
+        $colon = $hostPart.LastIndexOf(':')
+        if ($colon -ge 0) {
+            $hport = $hostPart.Substring($colon + 1)
+            $hip = $hostPart.Substring(0, $colon)
+        }
+        if ($hip -in @('0.0.0.0', '::', '[::]', ':')) { $hip = '' }
+        $label = $hport
+        if ($hip -ne '') { $label = "${hip}:${hport}" }
+        if ($hport -cne $cport) { $label += "$arrow$cport" }
+        if ($proto -cne 'tcp') { $label += "/$proto" }
+        if (-not $out.Contains($label)) { $out.Add($label) }
+    }
+    if ($out.Count -eq 0) { return '-' }
+    return ($out -join ',')
+}
+
+# ---------------- SANITIZATION ----------------
+# Engine output is untrusted: terminal escape sequences must never reach the screen.
+
+# Removes C0 (except tab and newline), DEL and C1 control characters.
+function Remove-ControlChar([string]$Text) {
+    return $Text -replace '[\x00-\x08\x0B-\x1F\x7F-\x9F]', ''
+}
+
+# The compose project label ends up in a column: only a safe alphabet is kept.
+function ConvertTo-SafeProject([string]$Label) {
+    $p = $Label -replace '[^A-Za-z0-9_.-]', '_'
+    if ($p -eq '') { return '-' }
+    return $p
+}
+
+# Keeps only U+0020-U+007E (for text such as engine error messages).
+function ConvertTo-PrintableAscii([string]$Text) {
+    return $Text -replace '[^\x20-\x7E]', ''
+}
+
+# Last non-empty line of the engine's stderr as printable ASCII, '' if there is none.
+# A record can hold several lines. Escape sequences (CSI such as ESC[0m, OSC ending in
+# BEL or ESC\) are removed whole first, so a line made only of them counts as empty
+# instead of leaving residue such as "[0m". Runs in the refresher runspace: no $script: variables.
+function Get-LastErrorLine([string[]]$Lines) {
+    $last = ''
+    foreach ($record in @($Lines)) {
+        foreach ($line in ([string]$record -split '\r?\n')) {
+            $plain = [regex]::Replace($line, '\x1B\[[0-9;?]*[ -/]*[@-~]|\x1B\][^\x07\x1B]*(\x07|\x1B\\)', '')
+            $text = ConvertTo-PrintableAscii $plain
+            if ($text -ne '') { $last = $text }
+        }
+    }
+    return $last
+}
+
+# Path of the engine program itself: an alias or function with the same name (e.g. from
+# the user's profile) must not run in some places and the real program in others.
+function Resolve-EnginePath([string]$Engine) {
+    return (Get-Command -Name $Engine -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+}
+
+# Filter for log lines shown live. Only colours (ESC[...m) are kept; every other
+# ESC, the C0 controls (tab kept), DEL and the C1 controls are removed (CWE-150).
+# One pass, no replacement text: a removal can never compose a new sequence, and
+# the time stays linear on a crafted line (CWE-407). Must not read $script: variables.
+function Protect-LogLine([string]$Line) {
+    return [regex]::Replace($Line, '(\x1B\[[0-9;]*m)|[\x00-\x08\x0B-\x1F\x7F-\x9F]', '$1')
+}
+
+# ---------------- ENGINE ----------------
+# Everything in this section runs in the refresher runspace: no $script: variables.
+
+# 'ps -a' is the primary source (it includes stopped containers); 'stats' gives
+# the metrics of running containers only, joined by ID. Separators are real TABs,
+# so they do not depend on how the engine reads "\t". Fields that may be empty
+# carry a prefix (S: P: L:) so a split can never shift the columns.
+# The label uses the Go raw string (backticks): a double quote in an argument
+# is mangled differently by Windows PowerShell 5.1 and 7 when calling a native command.
+function Get-PsFormat([bool]$WithLabel) {
+    $tab = [string][char]9
+    $f = '{{.ID}}' + $tab + '{{.Names}}' + $tab + '{{.State}}' + $tab + 'S:{{.Status}}' + $tab + '{{.Image}}' + $tab + 'P:{{.Ports}}'
+    if ($WithLabel) { $f += $tab + 'L:{{.Label `com.docker.compose.project`}}' }
+    return $f
+}
+
+# The PID field is .PIDS in podman and .PIDs in docker: an unknown field makes the whole command fail.
+function Get-StatsFormat([string]$PidsField) {
+    $tab = [string][char]9
+    return '{{.ID}}' + $tab + '{{.CPUPerc}}' + $tab + '{{.MemPerc}}' + $tab + '{{.MemUsage}}' + $tab + '{{.' + $PidsField + '}}' + $tab + '{{.NetIO}}' + $tab + '{{.BlockIO}}'
+}
+
+# Runs the engine and collects stdout, stderr (as text) and the exit code, without printing anything.
+function Invoke-Engine([string]$Engine, [string[]]$Arguments) {
+    foreach ($a in $Arguments) {
+        if ($a.Contains('"')) { throw "Engine argument contains a double quote: $a" }
+    }
+    # Windows PowerShell 5.1 turns stderr lines into ErrorRecords: with the caller's
+    # 'Stop' preference the first one would abort the call.
+    $ErrorActionPreference = 'Continue'
+    # a stale value must not be read if the call fails to set one; the global is the refresher's own in its runspace
+    $global:LASTEXITCODE = 0
+    $items = @(& $Engine @Arguments 2>&1)
+    $code = $LASTEXITCODE
+    $out = New-Object System.Collections.Generic.List[string]
+    $err = New-Object System.Collections.Generic.List[string]
+    $all = New-Object System.Collections.Generic.List[string]
+    foreach ($item in $items) {
+        $text = [string]$item
+        if ($item -is [System.Management.Automation.ErrorRecord]) { $err.Add($item.ToString()); $text = $item.ToString() }
+        else { $out.Add($text) }
+        $all.Add($text)
+    }
+    # All keeps both streams in the order they arrived, like 2>&1 in a shell
+    return [pscustomobject]@{ ExitCode = [int]$code; Out = $out.ToArray(); Err = $err.ToArray(); All = $all.ToArray() }
+}
+
+# ---------------- SNAPSHOT ----------------
+
+function Get-SplitField([string[]]$Fields, [int]$Index) {
+    if ($Index -lt $Fields.Length) { return $Fields[$Index] }
+    return ''
+}
+
+function Get-OrDash([string]$Text) {
+    if ($Text -eq '') { return '-' }
+    return $Text
+}
+
+# Joins the 'ps' lines with the latest 'stats' lines by container ID: one row per container.
+# Emits the rows as a pipeline stream: callers wrap the call in @() to get an array.
+function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
+    $tab = [char]9
+    # first line wins, like the first match in the bash version
+    $stats = @{}
+    foreach ($line in $StatsLines) {
+        $f = (Remove-ControlChar $line).Split($tab, 7)
+        if ($f[0] -ne '' -and -not $stats.ContainsKey($f[0])) { $stats[$f[0]] = $f }
+    }
+    foreach ($raw in $PsLines) {
+        # nothing from the engine may carry control characters to the screen (CWE-150)
+        $f = (Remove-ControlChar $raw).Split($tab, 7)
+        $id = Get-SplitField $f 0
+        $name = Get-SplitField $f 1
+        if ($id -eq '' -or $name -eq '') { continue }
+        $status = Get-SplitField $f 3
+        if ($status.StartsWith('S:', [StringComparison]::Ordinal)) { $status = $status.Substring(2) }
+        $ports = Get-SplitField $f 5
+        if ($ports.StartsWith('P:', [StringComparison]::Ordinal)) { $ports = $ports.Substring(2) }
+        $project = Get-SplitField $f 6
+        if ($project.StartsWith('L:', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
+        $state = Get-NormalizedState (Get-SplitField $f 2)
+        $active = Test-ActiveState $state
+        $uptime = '-'
+        if ($active) { $uptime = Format-Uptime $status }
+        # right after a stop the stats still hold the last sampling: metrics only if active
+        $m = @('', '', '', '', '', '')
+        if ($active -and $stats.ContainsKey($id)) {
+            $s = $stats[$id]
+            for ($i = 0; $i -lt 6; $i++) { $m[$i] = Get-SplitField $s ($i + 1) }
+        }
+        [pscustomobject]@{
+            Name     = $name
+            Id       = $id
+            State    = $state
+            Health   = Get-HealthStatus $state $status
+            Cpu      = Get-OrDash $m[0]
+            Mem      = Get-OrDash $m[1]
+            MemUsage = Get-OrDash $m[2]
+            Pids     = Get-OrDash $m[3]
+            Net      = Get-OrDash $m[4]
+            Block    = Get-OrDash $m[5]
+            Ports    = Format-Ports $ports
+            Image    = Format-Image (Get-SplitField $f 4)
+            Uptime   = $uptime
+            Project  = ConvertTo-SafeProject $project
+        }
+    }
+}
+
+# One round of the refresher. The format fallbacks (no label, other PID field name)
+# are remembered in $Shared for the following rounds. The snapshot is assigned
+# once, so the UI never sees a half-built one.
+function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithStats) {
+    try {
+        if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
+        if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
+        if (-not $Shared.ContainsKey('StatsLines')) { $Shared.StatsLines = @() }
+
+        $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $Shared.PsLabel))
+        $r = & $Invoker $psArgs
+        if ($r.ExitCode -ne 0 -and $Shared.PsLabel) {
+            # the engine may not know '.Label': if it works without it, groups are given up
+            $Shared.PsLabel = $false
+            $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $false))
+            $r = & $Invoker $psArgs
+            if ($r.ExitCode -ne 0) { $Shared.PsLabel = $true }
+        }
+        $psLines = @()
+        $psError = ''
+        if ($r.ExitCode -eq 0) { $psLines = @($r.Out) }
+        else {
+            # like bash the snapshot is published empty, but the failure stays visible
+            $detail = Get-LastErrorLine $r.Err
+            if ($detail -eq '') { $detail = 'unknown error' }
+            $psError = "$Engine ps failed: $detail"
+        }
+
+        if ($WithStats) {
+            $statsArgs = [string[]]@('stats', '--no-stream', '--format', (Get-StatsFormat $Shared.PidsField))
+            $r = & $Invoker $statsArgs
+            if ($r.ExitCode -ne 0) {
+                $other = 'PIDS'
+                if ($Shared.PidsField -ceq 'PIDS') { $other = 'PIDs' }
+                $statsArgs = [string[]]@('stats', '--no-stream', '--format', (Get-StatsFormat $other))
+                $r = & $Invoker $statsArgs
+                if ($r.ExitCode -eq 0) { $Shared.PidsField = $other }
+            }
+            if ($r.ExitCode -eq 0) { $Shared.StatsLines = @($r.Out) }
+            else { $Shared.StatsLines = @() }
+        }
+
+        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines))
+        $Shared.Version = 1 + [int]$Shared.Version
+        $Shared.Error = $psError
+    }
+    catch {
+        $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
+    }
+}
+
+# ---------------- REFRESHER ----------------
+# The refresher runs in its own runspace and talks to the UI only through a
+# synchronized hashtable ('Shared') and an event ('Wake', instead of SIGUSR1).
+
+# Body of the refresher runspace. Like bash, it starts with a snapshot without
+# stats, so the list shows up at once and the metrics shortly after; a wake asks
+# for that again right away (e.g. after an action), with the previous metrics.
+function Invoke-RefresherLoop([string]$Engine, [string]$EnginePath, [hashtable]$Shared, [Threading.AutoResetEvent]$Wake, [int]$IntervalMs) {
+    $ErrorActionPreference = 'Stop'
+    # created here, not passed in: a scriptblock stays bound to the runspace that created it
+    $invoker = { param([string[]]$Arguments) Invoke-Engine $EnginePath $Arguments }
+    $force = $true
+    while (-not $Shared.Stop) {
+        try {
+            if ($force) {
+                $force = $false
+                Update-Snapshot $Engine $Shared $invoker $false
+            }
+            if (-not $Shared.Stop) { Update-Snapshot $Engine $Shared $invoker $true }
+        }
+        catch {
+            # nobody would see the runspace die: the failure goes to the status line and the loop goes on
+            $Shared.Error = ConvertTo-PrintableAscii $_.Exception.Message
+        }
+        $woken = $Wake.WaitOne($IntervalMs)
+        if ($woken -and -not $Shared.Stop) { $force = $true }
+    }
+}
+
+# The functions the refresher runspace needs: the loop and everything it calls.
+$script:RefresherFunctions = @(
+    'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
+    'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
+    'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
+    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine'
+)
+
+# The runspace gets the function definitions as text, so no script file is
+# loaded there (and the execution policy does not apply).
+# Engine is the name (messages, PID field), EnginePath the program that is run.
+# IntervalMs is the pause between rounds (1 s like bash; the tests change it).
+function Start-Refresher([string]$Engine, [string]$EnginePath, [int]$IntervalMs = 1000) {
+    $iss = [Management.Automation.Runspaces.InitialSessionState]::CreateDefault()
+    foreach ($name in $script:RefresherFunctions) {
+        $cmd = Get-Command -Name $name -CommandType Function -ErrorAction SilentlyContinue
+        if ($null -eq $cmd) { throw "Error: refresher function not found: $name" }
+        $iss.Commands.Add((New-Object Management.Automation.Runspaces.SessionStateFunctionEntry -ArgumentList $name, $cmd.Definition))
+    }
+    $pidsField = 'PIDS'
+    if ($Engine -like '*docker*') { $pidsField = 'PIDs' }
+    $shared = [hashtable]::Synchronized(@{
+            Snapshot   = @()
+            Error      = ''
+            Stop       = $false
+            PsLabel    = $true
+            PidsField  = $pidsField
+            StatsLines = @()
+            Version    = 0
+        })
+    $wake = New-Object Threading.AutoResetEvent -ArgumentList $false
+    $runspace = $null
+    $ps = $null
+    try {
+        $runspace = [Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace($iss)
+        $runspace.Open()
+        $ps = [PowerShell]::Create()
+        $ps.Runspace = $runspace
+        [void]$ps.AddCommand('Invoke-RefresherLoop').AddParameter('Engine', $Engine).AddParameter('EnginePath', $EnginePath).AddParameter('Shared', $shared).AddParameter('Wake', $wake).AddParameter('IntervalMs', $IntervalMs)
+        $handle = $ps.BeginInvoke()
+    }
+    catch {
+        # nothing half-started may survive a failed start
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $runspace) { $runspace.Dispose() }
+        $wake.Dispose()
+        throw
+    }
+    return @{
+        Shared     = $shared
+        Wake       = $wake
+        PowerShell = $ps
+        Runspace   = $runspace
+        Handle     = $handle
+        Disposed   = $false
+    }
+}
+
+function Request-Refresh([hashtable]$Refresher) {
+    if ($null -eq $Refresher -or $Refresher.Disposed) { return }
+    [void]$Refresher.Wake.Set()
+}
+
+# Called on every exit path, also after a failure: it must never throw.
+function Stop-Refresher([hashtable]$Refresher) {
+    if ($null -eq $Refresher -or $Refresher.Disposed) { return }
+    $Refresher.Disposed = $true
+    try {
+        $Refresher.Shared.Stop = $true
+        [void]$Refresher.Wake.Set()
+        # a round in progress (an engine call) is left to finish, up to 3 s
+        if ($Refresher.Handle.AsyncWaitHandle.WaitOne(3000)) { [void]$Refresher.PowerShell.EndInvoke($Refresher.Handle) }
+        else { $Refresher.PowerShell.Stop() }
+    }
+    catch { }
+    try { $Refresher.PowerShell.Dispose() } catch { }
+    try { $Refresher.Runspace.Dispose() } catch { }
+    try { $Refresher.Wake.Dispose() } catch { }
+}
+
+# ---------------- VIEW MODEL ----------------
+
+# Ordinal and case-insensitive: the order must not change with the culture.
+function Compare-Name([string]$A, [string]$B) {
+    return [string]::Compare($A, $B, [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Filtered, grouped and sorted rows plus totals and column widths.
+function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [bool]$Group,
+                      [ValidateSet('name', 'cpu', 'mem')][string]$Sort, [bool]$SortRev) {
+    # case-sensitive like Get-GroupIds: projects differing only by case are separate groups
+    $groupTotal = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+    $groupActive = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+    $totalCpu = [double]0
+    $totalMem = [double]0
+    $nTotal = 0
+    $kept = New-Object System.Collections.Generic.List[object]
+    $maxName = 0
+    $maxPorts = 0
+    $maxImage = 0
+
+    foreach ($r in @($Snapshot)) {
+        if ($null -eq $r -or [string]::IsNullOrEmpty($r.Name)) { continue }
+        $nTotal++
+        $totalCpu += ConvertTo-Number $r.Cpu
+        $totalMem += ConvertTo-Number $r.Mem
+        $proj = [string]$r.Project
+        if (-not $groupTotal.ContainsKey($proj)) { $groupTotal[$proj] = 0; $groupActive[$proj] = 0 }
+        $groupTotal[$proj] = 1 + $groupTotal[$proj]
+        $active = Test-ActiveState $r.State
+        if ($active) { $groupActive[$proj] = 1 + $groupActive[$proj] }
+        elseif (-not $ShowAll) { continue }
+        if ($Filter) {
+            $inName = $r.Name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $inProj = $proj.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            if (-not ($inName -or $inProj)) { continue }
+        }
+        if ($r.Name.Length -gt $maxName) { $maxName = $r.Name.Length }
+        if ($r.Ports.Length -gt $maxPorts) { $maxPorts = $r.Ports.Length }
+        if ($r.Image.Length -gt $maxImage) { $maxImage = $r.Image.Length }
+        $metric = [double]0
+        if ($Sort -eq 'cpu') { $metric = ConvertTo-Number $r.Cpu }
+        elseif ($Sort -eq 'mem') { $metric = ConvertTo-Number $r.Mem }
+        $kept.Add([pscustomobject]@{ Item = $r; Metric = $metric })
+    }
+
+    if ($Group) { $maxName += 2 }
+    $nameWidth = [Math]::Min(40, [Math]::Max(12, $maxName))
+    $portsWidth = [Math]::Min(36, [Math]::Max(5, $maxPorts))
+    $imageWidth = [Math]::Min(28, [Math]::Max(5, $maxImage))
+
+    # Total order (the Id breaks the last ties), so the unstable List.Sort is deterministic.
+    # No GetNewClosure: it would only see global functions, breaking `.\kontop.ps1`.
+    $cmp = {
+        param($X, $Y)
+        if ($Group) {
+            $px = $X.Item.Project; $py = $Y.Item.Project
+            if ($px -cne $py) {
+                if ($px -ceq '-') { return 1 }
+                if ($py -ceq '-') { return -1 }
+                $c = Compare-Name $px $py
+                # Compare-Name ignores case: names differing only by case still need a fixed order
+                if ($c -eq 0) { $c = [string]::CompareOrdinal($px, $py) }
+                return $c
+            }
+        }
+        if ($Sort -eq 'name') {
+            $c = Compare-Name $X.Item.Name $Y.Item.Name
+            if ($SortRev) { $c = -$c }
+        }
+        else {
+            $c = $Y.Metric.CompareTo($X.Metric)
+            if ($SortRev) { $c = -$c }
+            if ($c -eq 0) { $c = Compare-Name $X.Item.Name $Y.Item.Name }
+        }
+        if ($c -ne 0) { return $c }
+        return [string]::CompareOrdinal($X.Item.Id, $Y.Item.Id)
+    }
+    $kept.Sort([Comparison[object]]$cmp)
+
+    $rows = New-Object System.Collections.Generic.List[object]
+    $prev = $null
+    foreach ($k in $kept) {
+        $proj = [string]$k.Item.Project
+        if ($Group -and $proj -cne $prev) {
+            $rows.Add([pscustomobject]@{
+                Kind = 'group'; Key = "@G:$proj"; Project = $proj
+                Total = [int]$groupTotal[$proj]; Active = [int]$groupActive[$proj]
+            })
+            $prev = $proj
+        }
+        $rows.Add([pscustomobject]@{ Kind = 'container'; Key = [string]$k.Item.Id; Item = $k.Item })
+    }
+
+    return [pscustomobject]@{
+        Rows = $rows.ToArray(); NTotal = $nTotal; NShown = $kept.Count
+        TotalCpu = $totalCpu; TotalMem = $totalMem
+        NameWidth = $nameWidth; PortsWidth = $portsWidth; ImageWidth = $imageWidth
+    }
+}
+
+# The selection follows the key, not the position.
+function Select-ViewRow([string[]]$Keys, [string]$CurKey, [int]$Selected) {
+    # With no rows the key is kept, so the container is selected again when the rows come back.
+    if ($null -eq $Keys -or $Keys.Count -eq 0) { return [pscustomobject]@{ Selected = 0; CurKey = $CurKey } }
+    $list = @($Keys)
+    if ($CurKey) {
+        for ($i = 0; $i -lt $list.Count; $i++) {
+            if ($list[$i] -ceq $CurKey) { return [pscustomobject]@{ Selected = $i; CurKey = $CurKey } }
+        }
+    }
+    $sel = [Math]::Max(0, [Math]::Min($Selected, $list.Count - 1))
+    return [pscustomobject]@{ Selected = $sel; CurKey = $list[$sel] }
+}
+
+# Ids of a project's containers from the full snapshot: filter and 'active only' do not apply.
+# Returns a plain array ($null when empty): callers wrap it in @().
+function Get-GroupIds([object[]]$Snapshot, [string]$Project,
+                      [ValidateSet('active', 'inactive', 'all')][string]$Which) {
+    $ids = New-Object System.Collections.Generic.List[string]
+    foreach ($r in @($Snapshot)) {
+        if ($null -eq $r -or $r.Project -cne $Project) { continue }
+        $active = Test-ActiveState $r.State
+        if ($Which -eq 'active' -and -not $active) { continue }
+        if ($Which -eq 'inactive' -and $active) { continue }
+        $ids.Add([string]$r.Id)
+    }
+    return $ids.ToArray()
+}
+
+# ---------------- RENDERING ----------------
+
+$script:Esc = [string][char]27
+$script:Reset = $script:Esc + '[0m'
+$script:Bold = $script:Esc + '[1m'
+$script:Dim = $script:Esc + '[2m'
+$script:FgBlack = $script:Esc + '[30m'
+$script:FgRed = $script:Esc + '[31m'
+$script:FgGreen = $script:Esc + '[32m'
+$script:FgYellow = $script:Esc + '[33m'
+$script:FgWhite = $script:Esc + '[97m'
+$script:BgGreen = $script:Esc + '[42m'
+$script:BgCyan = $script:Esc + '[46m'
+$script:BgRed = $script:Esc + '[41m'
+$script:ClrEol = $script:Esc + '[K'
+# Autowrap off (a too-long line is clipped) and synchronized output (mode 2026).
+$script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
+$script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
+
+# Columns in priority order; the first MinCols are always shown, the others only if they fit.
+$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'PORTS', 'UPTIME', 'MEM USAGE', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
+$script:ColW = @(18, 10, 9, 7, 7, 12, 7, 20, 5, 16, 18, 18)
+$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'r', 'l', 'r', 'l', 'l', 'l')
+$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'ports', 'uptime', 'memu', 'pids', 'image', 'net', 'blk')
+$script:MinCols = 5
+$script:MsgTtlSeconds = 5
+
+# Footer entries in priority order: key, label. Narrow terminals show only the first ones that fit.
+$script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 'Shell', 'S', 'Start/Stop',
+    'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
+    't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
+
+# htop-style bar: LABEL[||||||||          12.3%]
+function Format-Meter([string]$Label, [double]$Percent, [int]$Width) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $pf = $Percent.ToString('0.0', $inv)
+    if ($pf -notmatch '^[0-9]+\.[0-9]$') { $pf = '0.0' }
+    $p = [int][Math]::Min([double]100, [Math]::Floor([double]::Parse($pf, $inv)))
+    $pctLabel = $pf + '%'
+    $field = [Math]::Max(1, $Width - $pctLabel.Length - 1)
+    $filled = [Math]::Min($field, [int][Math]::Floor($field * $p / 100))
+    $color = $script:FgGreen
+    if ($p -ge 80) { $color = $script:FgRed }
+    elseif ($p -ge 50) { $color = $script:FgYellow }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($script:Bold).Append($Label).Append($script:Reset)
+    [void]$sb.Append($script:Dim).Append('[').Append($script:Reset)
+    [void]$sb.Append($color).Append('|' * $filled).Append($script:Reset)
+    [void]$sb.Append(' ' * ($field - $filled)).Append(' ')
+    [void]$sb.Append($script:Bold).Append($pctLabel).Append($script:Reset)
+    [void]$sb.Append($script:Dim).Append(']').Append($script:Reset)
+    return $sb.ToString()
+}
+
+# At most $Width columns wide. While the filter is typed it shows the input field.
+function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
+    $sb = New-Object System.Text.StringBuilder
+    if ($FilterEdit) {
+        $need = [Math]::Max(1, $Width - 38)
+        if ($Filter.Length -gt $need) { $Filter = $Filter.Substring(0, $need) }
+        [void]$sb.Append($script:Bold).Append(' Filter: ').Append($script:Reset).Append($Filter)
+        [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
+        [void]$sb.Append('  ').Append($script:Dim).Append('Enter: apply   ESC: cancel').Append($script:Reset)
+        return $sb.ToString()
+    }
+    $used = 0
+    for ($i = 0; $i -lt $script:FootItems.Count; $i += 2) {
+        $k = $script:FootItems[$i]
+        $l = $script:FootItems[$i + 1]
+        $need = $k.Length + $l.Length + 3
+        if ($used + $need -gt $Width - 1) { break }
+        [void]$sb.Append($script:Bold).Append($script:FgWhite).Append($k).Append($script:Reset)
+        [void]$sb.Append($script:BgCyan).Append($script:FgBlack).Append(' ').Append($l).Append(' ').Append($script:Reset).Append(' ')
+        $used += $need
+    }
+    return $sb.ToString()
+}
+
+function Get-LoadColor([string]$Text) {
+    $m = [regex]::Match($Text, '^[0-9]*')
+    $hv = 0
+    if ($m.Length -gt 0 -and $m.Length -lt 9) { $hv = [int]$m.Value }
+    if ($hv -ge 80) { return $script:FgRed }
+    if ($hv -ge 50) { return $script:FgYellow }
+    return $script:FgGreen
+}
+
+function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
+    switch ($Key) {
+        { $_ -eq 'cpu' -or $_ -eq 'mem' } { return (Get-LoadColor $Value) }
+        'state' {
+            switch ($Item.State) {
+                'running' { return $script:FgGreen }
+                { $_ -in @('restarting', 'created', 'stopping') } { return $script:FgYellow }
+                'paused' { return $script:Dim }
+                { $_ -in @('exited', 'dead') } { return $script:FgRed }
+            }
+            return ''
+        }
+        'health' {
+            switch ($Item.Health) {
+                'healthy' { return $script:FgGreen }
+                'unhealthy' { return $script:FgRed }
+                'starting' { return $script:FgYellow }
+            }
+            return $script:Dim
+        }
+        'ports' {
+            # Ports of a stopped container are configured, not open.
+            if ($Item.Ports -eq '-' -or $Item.State -ne 'running') { return $script:Dim }
+            return $script:FgYellow
+        }
+        { $_ -in @('memu', 'pids', 'net', 'blk', 'image', 'uptime') } { return $script:Dim }
+    }
+    return ''
+}
+
+function Get-ItemValue([object]$Item, [string]$Key) {
+    switch ($Key) {
+        'name' { return [string]$Item.Name }
+        'state' { return [string]$Item.State }
+        'health' { return [string]$Item.Health }
+        'cpu' { return [string]$Item.Cpu }
+        'mem' { return [string]$Item.Mem }
+        'ports' { return [string]$Item.Ports }
+        'uptime' { return [string]$Item.Uptime }
+        'memu' { return [string]$Item.MemUsage }
+        'pids' { return [string]$Item.Pids }
+        'image' { return [string]$Item.Image }
+        'net' { return [string]$Item.Net }
+        'blk' { return [string]$Item.Block }
+    }
+    return ''
+}
+
+# One string per screen row. Full-width lines carry no clear-to-EOL: past the last column it
+# would erase the last character. Updates $S.Offset to keep the selection in the window.
+function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [datetime]::Now) {
+    $cols = [Math]::Max(40, $Width)
+    $visible = [Math]::Max(1, $Height - 5)
+    $view = $S.View
+    $rows = @($view.Rows)
+    $count = $rows.Count
+
+    $selected = [int]$S.Selected
+    $offset = [int]$S.Offset
+    if ($count -gt 0) {
+        $selected = [Math]::Max(0, [Math]::Min($selected, $count - 1))
+        if ($selected -lt $offset) { $offset = $selected }
+        if ($selected -gt $offset + $visible - 1) { $offset = $selected - $visible + 1 }
+        $offset = [Math]::Max(0, $offset)
+    }
+    else { $offset = 0 }
+    $S.Offset = $offset
+
+    $lines = New-Object System.Collections.Generic.List[string]
+
+    $meterW = [Math]::Max(1, $cols - 6)
+    $cores = [Math]::Max(1, [double]$S.Cores)
+    $lines.Add((Format-Meter 'CPU ' ([double]$view.TotalCpu / $cores) $meterW))
+    $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+
+    # Ascending for name, descending for the metrics; reversing swaps them.
+    $ascending = ($S.Sort -eq 'name') -ne [bool]$S.SortRev
+    $arrow = $script:Sym.Down
+    if ($ascending) { $arrow = $script:Sym.Up }
+
+    $showMsg = $S.Msg -and (($Now - [datetime]$S.MsgTime).TotalSeconds -lt $script:MsgTtlSeconds)
+    if ($showMsg) {
+        $text = ' ' + [string]$S.Msg
+        if ($text.Length -gt $cols - 1) { $text = $text.Substring(0, $cols - 1) }
+        $lines.Add($script:FgYellow + $script:Bold + $text + $script:Reset + $script:ClrEol)
+    }
+    else {
+        $S.Msg = ''
+        $sortLabel = 'NAME'
+        if ($S.Sort -eq 'cpu') { $sortLabel = 'CPU' }
+        elseif ($S.Sort -eq 'mem') { $sortLabel = 'MEM' }
+        $shown = [string]$view.NShown
+        if ($view.NShown -ne $view.NTotal) { $shown = "$($view.NShown)/$($view.NTotal)" }
+        $status = " $($S.Engine)   Containers: $shown   Sort: $sortLabel $arrow   Cores: $($S.Cores)"
+        if ($S.Filter) { $status += "   Filter: $($S.Filter)" }
+        if (-not $S.ShowAll) { $status += '   [active only]' }
+        if ($S.Group) { $status += '   [groups]' }
+        if ($status.Length -gt $cols - 1) { $status = $status.Substring(0, $cols - 1) }
+        $lines.Add($script:Dim + $status + $script:Reset + $script:ClrEol)
+    }
+
+    $widths = @($script:ColW)
+    $widths[0] = $view.NameWidth
+    $widths[5] = $view.PortsWidth
+    $widths[9] = $view.ImageWidth
+    $show = 0
+    $used = 1
+    for ($c = 0; $c -lt $widths.Count; $c++) {
+        $need = $widths[$c] + 1
+        if ($c -lt $script:MinCols -or $used + $need -le $cols) { $show = $c + 1; $used += $need }
+        else { break }
+    }
+
+    $hdr = New-Object System.Text.StringBuilder
+    [void]$hdr.Append(' ')
+    $vis = 1
+    for ($c = 0; $c -lt $show; $c++) {
+        if ($script:ColKey[$c] -eq $S.Sort) {
+            $cell = Format-Fit ($script:ColHdr[$c] + $arrow) $widths[$c] $script:ColAln[$c]
+            [void]$hdr.Append($script:BgCyan).Append($cell).Append($script:BgGreen)
+        }
+        else { [void]$hdr.Append((Format-Fit $script:ColHdr[$c] $widths[$c] $script:ColAln[$c])) }
+        $vis += $widths[$c]
+        if ($c -lt $show - 1) { [void]$hdr.Append(' '); $vis++ }
+    }
+    if ($cols -gt $vis) { [void]$hdr.Append(' ' * ($cols - $vis)) }
+    $lines.Add($script:BgGreen + $script:FgBlack + $script:Bold + $hdr.ToString() + $script:Reset)
+
+    for ($i = 0; $i -lt $visible; $i++) {
+        $idx = $offset + $i
+        if ($idx -ge $count) { $lines.Add($script:ClrEol); continue }
+        $row = $rows[$idx]
+        $isSel = ($idx -eq $selected)
+
+        if ($row.Kind -eq 'group') {
+            $gname = [string]$row.Project
+            if ($gname -eq '-') { $gname = '(no project)' }
+            $cell = Format-Fit " $($script:Sym.Group) $gname  ($($row.Active)/$($row.Total) active)" $cols 'l'
+            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $script:Bold + $cell + $script:Reset) }
+            else { $lines.Add($script:Bold + $cell + $script:Reset) }
+            continue
+        }
+
+        $item = $row.Item
+        $sb = New-Object System.Text.StringBuilder
+        [void]$sb.Append(' ')
+        for ($c = 0; $c -lt $show; $c++) {
+            $key = $script:ColKey[$c]
+            $val = Get-ItemValue $item $key
+            if ($key -eq 'name' -and $S.Group) { $val = '  ' + $val }
+            $cell = Format-Fit $val $widths[$c] $script:ColAln[$c]
+            if ($isSel) { [void]$sb.Append($cell) }
+            else {
+                $col = Get-CellColor $key $val $item
+                if ($col) { [void]$sb.Append($col).Append($cell).Append($script:Reset) }
+                else { [void]$sb.Append($cell) }
+            }
+            if ($c -lt $show - 1) { [void]$sb.Append(' ') }
+        }
+        if ($isSel) {
+            $lines.Add($script:BgCyan + $script:FgBlack + (Format-Fit $sb.ToString() $cols 'l') + $script:Reset)
+        }
+        else { $lines.Add($sb.ToString() + $script:ClrEol) }
+    }
+
+    $lines.Add((Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)) + $script:ClrEol)
+    return $lines.ToArray()
+}
+
+# Only the lines that differ from the previous frame, each placed with an absolute sequence.
+function Get-FrameDiff([string[]]$Lines, [string[]]$Previous) {
+    $sb = New-Object System.Text.StringBuilder
+    $prev = @($Previous)
+    for ($y = 0; $y -lt $Lines.Count; $y++) {
+        if ($y -lt $prev.Count -and $Lines[$y] -ceq $prev[$y]) { continue }
+        [void]$sb.Append($script:Esc).Append('[').Append($y + 1).Append(';1H').Append($Lines[$y])
+    }
+    if ($sb.Length -eq 0) { return '' }
+    return $script:FrameBegin + $sb.ToString() + $script:FrameEnd
+}
+
+# ---------------- STARTUP CONFIGURATION ----------------
+
+# Initial sort key from KONTOP_SORT (empty means name).
+function Resolve-SortSetting([string]$Value) {
+    if ($Value -eq '') { return 'name' }
+    foreach ($key in @('name', 'cpu', 'mem')) {
+        if ($Value -ieq $key) { return $key }
+    }
+    throw "Error: invalid KONTOP_SORT='$Value' (allowed values: name, cpu, mem)."
+}
+
+# Name the script was launched with, without path or extension, reduced to safe characters.
+function Get-SelfName([string]$ScriptName) {
+    $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
+    $self = $self -replace '[^A-Za-z0-9_-]', ''
+    if ($self -eq '') { $self = 'kontop' }
+    return $self
+}
+
+# $Installed is the list of engines found in PATH (the caller builds it with Get-Command).
+function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Installed) {
+    $found = @($Installed | Where-Object { $_ })
+    if ($Requested -ne '') {
+        foreach ($e in $found) {
+            if ($e -ieq $Requested) { return $Requested }
+        }
+        throw "Error: '$Requested' not found in PATH."
+    }
+    # A launch name starting with 'p' (e.g. a copy called ptop) prefers podman.
+    $self = Get-SelfName $ScriptName
+    if ($self.StartsWith('p', [StringComparison]::OrdinalIgnoreCase)) { $preference = @('podman', 'docker') }
+    else { $preference = @('docker', 'podman') }
+    foreach ($p in $preference) {
+        foreach ($e in $found) {
+            if ($e -ieq $p) { return $p }
+        }
+    }
+    throw "Error: neither 'podman' nor 'docker' found in PATH."
+}
+
+# Asks the engine for its CPU count: with Docker Desktop or podman machine the
+# containers run in a VM whose count differs from the host's.
+function Get-CoreCount([scriptblock]$Invoker) {
+    foreach ($field in @('{{.NCPU}}', '{{.Host.CPUs}}')) {
+        $r = & $Invoker @('info', '--format', $field)
+        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
+            $text = ([string]$r.Out[0]).Trim()
+            if ($text -match '^[1-9][0-9]*$') {
+                return [int]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
+            }
+        }
+    }
+    return [Environment]::ProcessorCount
+}
+
+# The engine must answer BEFORE entering the interface: otherwise only an empty
+# list would show up, with no clue why. Returns '' when ready, else the error text.
+function Test-EngineReady([string]$Engine, [scriptblock]$Invoker) {
+    $r = & $Invoker @('ps', '-q')
+    if ($r.ExitCode -eq 0) { return '' }
+    return "Error: '$Engine ps' is not responding: $(Get-LastErrorLine $r.Err)"
+}
+
+# ---------------- TERMINAL ----------------
+
+# Saves what it changes, so Exit-Tui can put the console back as it was.
+function Enter-Tui {
+    $saved = @{ Done = $false; OutputEncoding = $null; InputEncoding = $null; TreatControlCAsInput = $null; CursorVisible = $null }
+    try { $saved.OutputEncoding = [Console]::OutputEncoding } catch { }
+    try { $saved.InputEncoding = [Console]::InputEncoding } catch { }
+    try { $saved.TreatControlCAsInput = [Console]::TreatControlCAsInput } catch { }
+    try { $saved.CursorVisible = [Console]::CursorVisible } catch { }
+    try {
+        # before the refresher starts: native output is decoded with this encoding
+        $utf8 = New-Object Text.UTF8Encoding $false
+        [Console]::OutputEncoding = $utf8
+        [Console]::InputEncoding = $utf8
+        # Ctrl+C becomes a key, so the loop can exit cleanly with 130
+        [Console]::TreatControlCAsInput = $true
+        [Console]::Out.Write($script:Esc + '[?1049h' + $script:Esc + '[?25l')
+    }
+    catch {
+        Exit-Tui $saved
+        throw
+    }
+    return $saved
+}
+
+# Every step is tried on its own: one failed restore must not block the others.
+function Exit-Tui([hashtable]$Saved) {
+    if ($null -eq $Saved -or $Saved.Done) { return }
+    $Saved.Done = $true
+    try { [Console]::Out.Write($script:Esc + '[?7h' + $script:Esc + '[?2026l' + $script:Esc + '[?25h' + $script:Esc + '[?1049l') } catch { }
+    if ($null -ne $Saved.OutputEncoding) { try { [Console]::OutputEncoding = $Saved.OutputEncoding } catch { } }
+    if ($null -ne $Saved.InputEncoding) { try { [Console]::InputEncoding = $Saved.InputEncoding } catch { } }
+    if ($null -ne $Saved.TreatControlCAsInput) { try { [Console]::TreatControlCAsInput = $Saved.TreatControlCAsInput } catch { } }
+    if ($null -ne $Saved.CursorVisible) { try { [Console]::CursorVisible = $Saved.CursorVisible } catch { } }
+}
+
+# ---------------- KEYS ----------------
+
+function Test-InterruptKey([ConsoleKeyInfo]$Key) {
+    if ($Key.KeyChar -eq [char]3) { return $true }
+    # AltGr arrives as Ctrl+Alt: AltGr+C types a character on some layouts (Polish U+0107)
+    $ctrl = [bool]($Key.Modifiers -band [ConsoleModifiers]::Control)
+    $alt = [bool]($Key.Modifiers -band [ConsoleModifiers]::Alt)
+    return ($Key.Key -eq [ConsoleKey]::C -and $ctrl -and -not $alt)
+}
+
+# Waits until a key is available or the time is over (the loops redraw or refresh meanwhile).
+function Wait-KeyOrTimeout([int]$Milliseconds) {
+    $tick = [Diagnostics.Stopwatch]::StartNew()
+    while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt $Milliseconds) { Start-Sleep -Milliseconds 10 }
+}
+
+# Like bash move_to: clamped to the rows, and the selection key follows.
+function Set-Selection([hashtable]$S, [int]$Index) {
+    $rows = @($S.View.Rows)
+    if ($rows.Count -eq 0) {
+        # the key is kept, like Select-ViewRow, so the container is selected again when the rows come back
+        $S.Selected = 0
+        return
+    }
+    $S.Selected = [Math]::Max(0, [Math]::Min($Index, $rows.Count - 1))
+    $S.CurKey = [string]$rows[$S.Selected].Key
+}
+
+# A different key changes the sort key, the same key reverses the direction.
+function Set-Sort([hashtable]$S, [string]$Sort) {
+    if ($S.Sort -ceq $Sort) { $S.SortRev = -not $S.SortRev }
+    else {
+        $S.Sort = $Sort
+        $S.SortRev = $false
+    }
+    $S.NeedView = $true
+}
+
+# Applies a key to the state. Returns '' or the command the main loop must run.
+function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+
+    # Navigation and ESC work in every mode, like the escape sequences in bash.
+    switch ($Key.Key) {
+        ([ConsoleKey]::UpArrow) { Set-Selection $S ($S.Selected - 1); return '' }
+        ([ConsoleKey]::DownArrow) { Set-Selection $S ($S.Selected + 1); return '' }
+        ([ConsoleKey]::PageUp) { Set-Selection $S ($S.Selected - 10); return '' }
+        ([ConsoleKey]::PageDown) { Set-Selection $S ($S.Selected + 10); return '' }
+        ([ConsoleKey]::Home) { Set-Selection $S 0; return '' }
+        ([ConsoleKey]::End) { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
+        ([ConsoleKey]::Escape) {
+            if ($S.FilterEdit -or $S.Filter) {
+                $S.Filter = ''
+                $S.FilterEdit = $false
+                $S.NeedView = $true
+            }
+            return ''
+        }
+    }
+
+    $c = $Key.KeyChar
+    if ($S.FilterEdit) {
+        if ($Key.Key -eq [ConsoleKey]::Enter) { $S.FilterEdit = $false }
+        elseif ($Key.Key -eq [ConsoleKey]::Backspace -or $c -eq [char]8 -or $c -eq [char]127) {
+            if ($S.Filter.Length -gt 0) { $S.Filter = $S.Filter.Substring(0, $S.Filter.Length - 1) }
+            $S.NeedView = $true
+        }
+        # a lone surrogate would leave half a character in the filter
+        elseif ($c -ne [char]0 -and -not [char]::IsControl($c) -and -not [char]::IsSurrogate($c)) {
+            if ($S.Filter.Length -lt 40) { $S.Filter += [string]$c }
+            $S.NeedView = $true
+        }
+        return ''
+    }
+
+    switch -CaseSensitive ([string]$c) {
+        'q' { return 'quit' }
+        'j' { Set-Selection $S ($S.Selected + 1); return '' }
+        'k' { Set-Selection $S ($S.Selected - 1); return '' }
+        'g' { Set-Selection $S 0; return '' }
+        'G' { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
+        'c' { Set-Sort $S 'cpu'; return '' }
+        'm' { Set-Sort $S 'mem'; return '' }
+        'n' { Set-Sort $S 'name'; return '' }
+        '/' { $S.FilterEdit = $true; return '' }
+        'a' { $S.ShowAll = -not $S.ShowAll; $S.NeedView = $true; return '' }
+        't' { $S.Group = -not $S.Group; $S.NeedView = $true; return '' }
+        '?' { return 'help' }
+        'h' { return 'help' }
+        'l' { return 'logs' }
+        'L' { return 'logview' }
+        's' { return 'shell' }
+        'i' { return 'inspect' }
+        'S' { return 'startstop' }
+        'p' { return 'pause' }
+        'x' { return 'kill' }
+        'd' { return 'remove' }
+        'r' { return 'restart' }
+    }
+    return ''
+}
+
+# ---------------- HELP ----------------
+
+function Get-HelpLines([string]$Self) {
+    $b = $script:Bold
+    $r = $script:Reset
+    $d = $script:Dim
+    return @(
+        "$b $Self $($script:Sym.Dash) keys$r"
+        ''
+        "$b Navigation$r"
+        "   $($script:Sym.KeyUp) $($script:Sym.KeyDown)  k j        previous / next row"
+        '   PgUp PgDn       page                  g G  Home End   top / bottom of the list'
+        ''
+        "$b View$r"
+        '   c  m  n         sort by CPU / MEM / name; the same key again reverses the order'
+        '   /               filter on name and project (Enter applies, ESC cancels or clears)'
+        '   a               show / hide stopped containers'
+        '   t               group by compose project'
+        ''
+        "$b Container$r"
+        '   l               live logs (q or ESC to go back)'
+        '   L               logs in a viewer, to scroll and search (q to go back)'
+        '   s               shell in the container    i   inspect'
+        '   S               start / stop              p   pause / unpause'
+        '   r               restart                   x   kill'
+        '   d               remove (forced if active)'
+        ''
+        "$b Group (project row, with groups on)$r"
+        '   S               start / stop all the containers of the project'
+        '   r               restart all the containers of the project'
+        ''
+        '   ? h             this help                 q   quit'
+        ''
+        "$d Initial sort key: KONTOP_SORT=name|cpu|mem variable$r"
+        ''
+        "$d Press any key to go back...$r"
+    )
+}
+
+# Returns the key that closed the help: a Ctrl+C there still quits.
+function Show-Help([string]$Self) {
+    $text = $script:Esc + '[2J' + $script:Esc + '[H' + ((Get-HelpLines $Self) -join "`r`n") + "`r`n"
+    [Console]::Out.Write($text)
+    return [Console]::ReadKey($true)
+}
+
+# ---------------- ACTIONS ----------------
+
+# Status message when action $Label (bash labels: kill, rm, pause, log, inspect, shell)
+# is asked on a group row; one place for every caller, like bash sel_container.
+function Get-GroupMessage([string]$Label) {
+    return "${Label}: select a container, not a group"
+}
+
+# What an action on the selected row would do, without doing it: either a Message
+# (not applicable, or nothing to do when empty) or the Prompts to confirm, then
+# Description + Arguments for the engine. Texts are those of the bash version.
+function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'remove')][string]$Action,
+                        [object]$Row, [object[]]$Snapshot) {
+    $plan = [pscustomobject]@{ Message = ''; Prompts = [string[]]@(); Description = ''; Arguments = [string[]]@() }
+    if ($Row.Kind -eq 'group') {
+        $project = [string]$Row.Project
+        if ($Action -eq 'startstop' -or $Action -eq 'restart') {
+            $label = 'start/stop'
+            if ($Action -eq 'restart') { $label = 'restart' }
+            if ($project -ceq '-') {
+                $plan.Message = "${label}: these containers do not belong to a compose project"
+                return $plan
+            }
+            $verb = $Action
+            $ids = @()
+            if ($Action -eq 'restart') {
+                $ids = @(Get-GroupIds $Snapshot $project 'all')
+            }
+            else {
+                $ids = @(Get-GroupIds $Snapshot $project 'active')
+                $verb = 'stop'
+                if ($ids.Count -eq 0) {
+                    $ids = @(Get-GroupIds $Snapshot $project 'inactive')
+                    $verb = 'start'
+                }
+            }
+            if ($ids.Count -eq 0) { return $plan }
+            $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) stack '$project'"
+            if ($verb -eq 'stop') { $what += " ($($ids.Count) active containers)?" }
+            else { $what += " ($($ids.Count) containers)?" }
+            $plan.Prompts = [string[]]@($what)
+            $plan.Description = "$verb stack $project"
+            $plan.Arguments = [string[]]@(@($verb) + $ids)
+            return $plan
+        }
+        $names = @{ kill = 'kill'; remove = 'rm'; pause = 'pause' }
+        $plan.Message = Get-GroupMessage $names[$Action]
+        return $plan
+    }
+
+    $name = [string]$Row.Item.Name
+    $id = [string]$Row.Item.Id
+    $state = [string]$Row.Item.State
+    switch ($Action) {
+        'startstop' {
+            $verb = 'start'
+            if (Test-ActiveState $state) { $verb = 'stop' }
+            $plan.Prompts = [string[]]@("$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) '$name'?")
+            $plan.Description = "$verb $name"
+            $plan.Arguments = [string[]]@($verb, $id)
+        }
+        'restart' {
+            $plan.Prompts = [string[]]@("Restart '$name'?")
+            $plan.Description = "restart $name"
+            $plan.Arguments = [string[]]@('restart', $id)
+        }
+        'kill' {
+            $plan.Prompts = [string[]]@("Kill '$name'?")
+            $plan.Description = "kill $name"
+            $plan.Arguments = [string[]]@('kill', $id)
+        }
+        'pause' {
+            if ($state -ceq 'paused') {
+                $plan.Prompts = [string[]]@("Unpause '$name'?")
+                $plan.Description = "unpause $name"
+                $plan.Arguments = [string[]]@('unpause', $id)
+            }
+            elseif ($state -ceq 'running') {
+                $plan.Prompts = [string[]]@("Pause '$name'?")
+                $plan.Description = "pause $name"
+                $plan.Arguments = [string[]]@('pause', $id)
+            }
+            else { $plan.Message = "pause ${name}: the container is not running ($state)" }
+        }
+        'remove' {
+            # 'rm' fails on an active container: a second confirmation precedes the forced removal
+            if (Test-ActiveState $state) {
+                $plan.Prompts = [string[]]@("Permanently remove '$name'?", "'$name' is active: force removal (kill + rm)?")
+                $plan.Description = "rm -f $name"
+                $plan.Arguments = [string[]]@('rm', '-f', $id)
+            }
+            else {
+                $plan.Prompts = [string[]]@("Permanently remove '$name'?")
+                $plan.Description = "rm $name"
+                $plan.Arguments = [string[]]@('rm', $id)
+            }
+        }
+    }
+    return $plan
+}
+
+# Runs one engine command and returns the status message. The engine text is reduced
+# to printable ASCII before it reaches the status line (CWE-150).
+# Invoker: { param([string[]]$Arguments) } returning ExitCode / Err like Invoke-Engine.
+function Invoke-EngineAction([string]$Description, [string[]]$Arguments, [scriptblock]$Invoker) {
+    try { $r = & $Invoker $Arguments }
+    catch { $r = [pscustomobject]@{ ExitCode = 1; Err = @([string]$_.Exception.Message) } }
+    if ($r.ExitCode -eq 0) { return "${Description}: ok" }
+    return Get-EngineFailure $Description $r
+}
+
+# "<description>: FAILED - <last error line>", reduced to printable ASCII (CWE-150).
+function Get-EngineFailure([string]$Description, [object]$Result) {
+    $text = Get-LastErrorLine $Result.Err
+    if ($text -eq '') { $text = 'unknown error' }
+    return "${Description}: FAILED $($script:Sym.Dash) $text"
+}
+
+# A coloured line on the last row of the window.
+function Get-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
+    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    return $script:Esc + "[$Height;1H" + $Colour + $Text + $script:Reset + $script:ClrEol
+}
+
+function Write-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
+    [Console]::Out.Write((Get-StatusLine $Text $Colour $Width $Height))
+}
+
+# Only y / Y confirms; Ctrl+C quits the monitor like in bash (trap 'exit 130' INT).
+# Returns 'yes', 'no' or 'interrupt'.
+function Get-ConfirmationAnswer([ConsoleKeyInfo]$Key) {
+    if (Test-InterruptKey $Key) { return 'interrupt' }
+    if ($Key.KeyChar -ceq 'y' -or $Key.KeyChar -ceq 'Y') { return 'yes' }
+    return 'no'
+}
+
+# Red line on the last row.
+function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
+    Write-StatusLine " $Prompt [y/N] " ($script:BgRed + $script:FgWhite + $script:Bold) $Width $Height
+    return Get-ConfirmationAnswer ([Console]::ReadKey($true))
+}
+
+# ---------------- SHELL ----------------
+
+# Why a shell cannot be opened on $Row (status message), or '' when it can.
+# Invoker: { param([string[]]$Arguments) } returning ExitCode like Invoke-Engine.
+function Get-ShellRefusal([object]$Row, [scriptblock]$Invoker) {
+    if ($Row.Kind -eq 'group') { return Get-GroupMessage 'shell' }
+    $name = [string]$Row.Item.Name
+    $state = [string]$Row.Item.State
+    if ($state -cne 'running') { return "shell ${name}: the container is not running ($state)" }
+    # minimal (distroless) images have no shell
+    try { $r = & $Invoker @('exec', [string]$Row.Item.Id, 'sh', '-c', 'exit 0') }
+    catch { $r = [pscustomobject]@{ ExitCode = 1 } }
+    if ($r.ExitCode -ne 0) { return "shell ${name}: no shell available in the container" }
+    return ''
+}
+
+# Not "& engine ...": inside a function whose output is captured (exit (Start-Kontop)),
+# & connects the engine to a pipe instead of the console, so the shell never shows up.
+function New-ShellStartInfo([string]$EnginePath, [string]$Id) {
+    if ($Id -cnotmatch $script:SafeArgumentPattern) { throw "Error: unsafe argument for the engine: $Id" }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $EnginePath
+    $info.Arguments = 'exec -it ' + $Id + ' sh -c "if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi"'
+    $info.UseShellExecute = $false
+    $info.RedirectStandardInput = $false
+    $info.RedirectStandardOutput = $false
+    $info.RedirectStandardError = $false
+    $info.CreateNoWindow = $false
+    return $info
+}
+
+# bash if present, otherwise sh; chosen inside the container with one exec, so leaving
+# with a non-zero code does not open a second shell. The console stays attached to the
+# engine (no redirection), like bash: the screen is cleared and the shell runs in place.
+function Enter-ContainerShell([string]$EnginePath, [object]$Row, [hashtable]$S) {
+    $message = Get-ShellRefusal $Row { param([string[]]$Arguments) Invoke-Engine $EnginePath $Arguments }
+    if ($message) {
+        $S.Msg = $message
+        $S.MsgTime = [datetime]::Now
+        return
+    }
+    try {
+        [Console]::TreatControlCAsInput = $false
+        [Console]::Out.Write($script:Esc + '[2J' + $script:Esc + '[H' + $script:Esc + '[?25h')
+        $proc = New-Object System.Diagnostics.Process
+        $proc.StartInfo = New-ShellStartInfo $EnginePath ([string]$Row.Item.Id)
+        try {
+            [void]$proc.Start()
+            $proc.WaitForExit()
+        }
+        finally { $proc.Dispose() }
+    }
+    finally {
+        [Console]::TreatControlCAsInput = $true
+        [Console]::Out.Write($script:Esc + '[?25l')
+    }
+}
+
+# ---------------- TEXT VIEWER ----------------
+# Built-in pager for L (logs) and i (inspect), instead of less. The text stays in memory.
+
+$script:ColourSequence = '\x1B\[[0-9;]*m'
+$script:ColourRegex = New-Object System.Text.RegularExpressions.Regex $script:ColourSequence, 'Compiled'
+$script:SurrogateRegex = New-Object System.Text.RegularExpressions.Regex '[\uD800-\uDFFF]', 'Compiled'
+
+# First line that contains Text (case-insensitive), starting after From in the given
+# direction and wrapping around; -1 if there is none. Colour sequences are not text.
+function Find-ViewerMatch([string[]]$Lines, [string]$Text, [int]$From, [ValidateSet(1, -1)][int]$Direction) {
+    $count = $Lines.Count
+    if ($count -eq 0 -or $Text -eq '') { return -1 }
+    for ($i = 1; $i -le $count; $i++) {
+        $index = ($From + $Direction * $i) % $count
+        if ($index -lt 0) { $index += $count }
+        $plain = [regex]::Replace($Lines[$index], $script:ColourSequence, '')
+        if ($plain.IndexOf($Text, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $index }
+    }
+    return -1
+}
+
+# Cuts a line to Width visible characters. Colour sequences take no width and are
+# never cut in half; a line with colours ends with a reset, so a colour left open
+# does not leak into the next row. Runs of text are copied whole: a per-character
+# loop is slow on PowerShell 7.
+function Get-VisiblePrefix([string]$Line, [int]$Width) {
+    $sb = New-Object System.Text.StringBuilder
+    $visible = 0
+    $pos = 0
+    $hasColour = $false
+    # function calls are costly in PowerShell: the common case (no surrogate pair) stays inline
+    $hasPair = $script:SurrogateRegex.IsMatch($Line)
+    $found = $script:ColourRegex.Matches($Line)
+    $count = $found.Count
+    for ($k = 0; $k -le $count; $k++) {
+        $end = $Line.Length
+        $m = $null
+        if ($k -lt $count) { $m = $found[$k]; $end = $m.Index }
+        $len = $end - $pos
+        if ($len -gt 0) {
+            $room = $Width - $visible
+            if ($room -le 0) { break }
+            if ($hasPair) {
+                $take = Get-RunLength $Line $pos $len $room
+                $chars = $take.Chars
+                $visible += $take.Visible
+            }
+            else {
+                $chars = [Math]::Min($len, $room)
+                $visible += $chars
+            }
+            [void]$sb.Append($Line.Substring($pos, $chars))
+            if ($chars -lt $len) { break }
+        }
+        if ($m) {
+            [void]$sb.Append($m.Value)
+            $hasColour = $true
+            $pos = $end + $m.Length
+        }
+    }
+    if ($hasColour) { [void]$sb.Append($script:Reset) }
+    return $sb.ToString()
+}
+
+# How much of Line[Start .. Start+Count) fits in Room visible characters; a surrogate
+# pair is one character and is never split.
+function Get-RunLength([string]$Line, [int]$Start, [int]$Count, [int]$Room) {
+    if ($Room -le 0) { return @{ Chars = 0; Visible = 0 } }
+    $take = [Math]::Min($Count, $Room)
+    $pair = $script:SurrogateRegex.Match($Line, $Start)
+    if (-not $pair.Success -or $pair.Index -ge $Start + $take) {
+        return @{ Chars = $take; Visible = $take }
+    }
+    $i = $Start
+    $end = $Start + $Count
+    $visible = 0
+    while ($i -lt $end -and $visible -lt $Room) {
+        $step = 1
+        if ([char]::IsHighSurrogate($Line[$i]) -and $i + 1 -lt $end -and [char]::IsLowSurrogate($Line[$i + 1])) { $step = 2 }
+        $i += $step
+        $visible++
+    }
+    return @{ Chars = $i - $Start; Visible = $visible }
+}
+
+function Move-ViewerMatch([hashtable]$V, [string[]]$Lines, [int]$From, [int]$Direction, [int]$Body) {
+    $found = Find-ViewerMatch $Lines $V.Search $From $Direction
+    if ($found -lt 0) {
+        $V.Match = -1
+        $V.Note = 'not found'
+        return
+    }
+    $V.Match = $found
+    $V.Top = [Math]::Min($found, [Math]::Max(0, $Lines.Count - $Body))
+}
+
+# Applies a key to the viewer state V (Top, Match, Search, Editing, Edit, Note).
+# Body = rows available for text. Returns 'back' or ''.
+function Invoke-ViewerKey([hashtable]$V, [string[]]$Lines, [ConsoleKeyInfo]$Key, [int]$Body) {
+    $maxTop = [Math]::Max(0, $Lines.Count - $Body)
+    $page = [Math]::Max(1, $Body)
+    $c = $Key.KeyChar
+    $V.Note = ''
+
+    if ($V.Editing) {
+        if ($Key.Key -eq [ConsoleKey]::Escape) { $V.Editing = $false }
+        elseif ($Key.Key -eq [ConsoleKey]::Enter) {
+            $V.Editing = $false
+            if ($V.Edit -ne '') {
+                $V.Search = $V.Edit
+                # from the line before the top, so a match on the top line counts
+                Move-ViewerMatch $V $Lines ($V.Top - 1) 1 $Body
+            }
+        }
+        elseif ($Key.Key -eq [ConsoleKey]::Backspace -or $c -eq [char]8 -or $c -eq [char]127) {
+            if ($V.Edit.Length -gt 0) { $V.Edit = $V.Edit.Substring(0, $V.Edit.Length - 1) }
+        }
+        elseif ($c -ne [char]0 -and -not [char]::IsControl($c) -and -not [char]::IsSurrogate($c)) {
+            if ($V.Edit.Length -lt 40) { $V.Edit += [string]$c }
+        }
+        return ''
+    }
+
+    switch ($Key.Key) {
+        ([ConsoleKey]::Escape) { return 'back' }
+        ([ConsoleKey]::UpArrow) { $V.Top = [Math]::Max(0, $V.Top - 1); return '' }
+        ([ConsoleKey]::DownArrow) { $V.Top = [Math]::Min($maxTop, $V.Top + 1); return '' }
+        ([ConsoleKey]::PageUp) { $V.Top = [Math]::Max(0, $V.Top - $page); return '' }
+        ([ConsoleKey]::PageDown) { $V.Top = [Math]::Min($maxTop, $V.Top + $page); return '' }
+        ([ConsoleKey]::Home) { $V.Top = 0; return '' }
+        ([ConsoleKey]::End) { $V.Top = $maxTop; return '' }
+    }
+    switch -CaseSensitive ([string]$c) {
+        'q' { return 'back' }
+        'j' { $V.Top = [Math]::Min($maxTop, $V.Top + 1) }
+        'k' { $V.Top = [Math]::Max(0, $V.Top - 1) }
+        ' ' { $V.Top = [Math]::Min($maxTop, $V.Top + $page) }
+        'g' { $V.Top = 0 }
+        'G' { $V.Top = $maxTop }
+        '/' {
+            $V.Editing = $true
+            $V.Edit = ''
+        }
+        'n' { Step-ViewerMatch $V $Lines 1 $Body }
+        'N' { Step-ViewerMatch $V $Lines -1 $Body }
+    }
+    return ''
+}
+
+# n / N: from the match on screen; if the user scrolled away, from the top.
+function Step-ViewerMatch([hashtable]$V, [string[]]$Lines, [int]$Direction, [int]$Body) {
+    if ($V.Search -eq '') { return }
+    $from = $V.Top
+    if ($Direction -eq 1) { $from = $V.Top - 1 }
+    if ($V.Match -ge $V.Top -and $V.Match -lt $V.Top + $Body) { $from = $V.Match }
+    Move-ViewerMatch $V $Lines $from $Direction $Body
+}
+
+# One entry per terminal row: the text rows, then the status line.
+function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$Width, [int]$Height) {
+    $body = [Math]::Max(0, $Height - 1)
+    $rows = New-Object System.Collections.Generic.List[string]
+    for ($y = 0; $y -lt $body; $y++) {
+        $index = $V.Top + $y
+        $text = ''
+        if ($index -lt $Lines.Count) { $text = Get-VisiblePrefix $Lines[$index] $Width }
+        if ($index -eq $V.Match -and $V.Search) {
+            # a colour reset inside the line would end the reverse video, so it is applied again
+            $reverse = $script:Esc + '[7m'
+            $text = $reverse + $script:ColourRegex.Replace($text, '$&' + $reverse) + $script:Reset
+        }
+        $rows.Add($text + $script:ClrEol)
+    }
+    if ($Height -lt 1) { return $rows.ToArray() }
+    # like less: the last line on screen
+    $position = [Math]::Min($Lines.Count, $V.Top + $body)
+    $status = " $Title  line $position/$($Lines.Count)"
+    if ($V.Editing) { $status = " /$($V.Edit)" }
+    elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
+    elseif ($V.Search -and $V.Match -ge 0) { $status += "  /$($V.Search): match at line $($V.Match + 1)" }
+    elseif ($V.Search) { $status += "  /$($V.Search)" }
+    $rows.Add($script:Esc + '[7m' + (Format-Fit $status $Width 'l') + $script:Reset)
+    return $rows.ToArray()
+}
+
+# Runs until q / ESC / Ctrl+C. The caller invalidates its own previous frame afterwards.
+function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
+    # a TAB would move the cursor by an unknown number of columns
+    $text = [string[]]@($Lines -replace "`t", '    ')
+    $V = @{ Top = 0; Match = -1; Search = ''; Editing = $false; Edit = ''; Note = '' }
+    $prev = @()
+    $lastW = -1
+    $lastH = -1
+    $dirty = $true
+    $first = $true
+    while ($true) {
+        $w = [Console]::WindowWidth
+        $h = [Math]::Max(1, [Console]::WindowHeight)
+        $body = [Math]::Max(0, $h - 1)
+        if ($first) {
+            if ($StartAtEnd) { $V.Top = [Math]::Max(0, $text.Count - $body) }
+            $first = $false
+        }
+        if ($w -ne $lastW -or $h -ne $lastH) {
+            $prev = @()
+            $lastW = $w
+            $lastH = $h
+            $dirty = $true
+        }
+        # a resize can leave Top past the new maximum
+        $V.Top = [Math]::Min($V.Top, [Math]::Max(0, $text.Count - $body))
+        if ($dirty) {
+            $frame = @(Get-ViewerFrame $Title $text $V $w $h)
+            $out = Get-FrameDiff $frame $prev
+            if ($out) { [Console]::Out.Write($out) }
+            $prev = $frame
+            $dirty = $false
+        }
+        Wait-KeyOrTimeout 100
+        while ([Console]::KeyAvailable) {
+            $key = [Console]::ReadKey($true)
+            # Ctrl+C goes back to the monitor, it does not quit
+            if (Test-InterruptKey $key) { return }
+            if ((Invoke-ViewerKey $V $text $key $body) -eq 'back') { return }
+            $dirty = $true
+        }
+    }
+}
+
+# Logs: both streams in arrival order, like the bash `2>&1`; inspect: the same. Returns
+# the lines, or a failure message.
+function Get-ViewerSource([string]$Kind, [string]$Id, [scriptblock]$Invoker) {
+    $arguments = [string[]]@('inspect', $Id)
+    $description = 'inspect'
+    if ($Kind -eq 'logs') {
+        $arguments = [string[]]@('logs', '--tail', '1000', $Id)
+        $description = 'logs'
+    }
+    try { $r = & $Invoker $arguments }
+    catch { $r = [pscustomobject]@{ ExitCode = 1; Out = @(); Err = @([string]$_.Exception.Message); All = @([string]$_.Exception.Message) } }
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($l in @($r.All)) { $lines.Add((Protect-LogLine ([string]$l))) }
+    if ($r.ExitCode -ne 0 -and @($r.Out).Count -eq 0) {
+        return [pscustomobject]@{ Lines = [string[]]@(); Message = (Get-EngineFailure $description $r) }
+    }
+    return [pscustomobject]@{ Lines = $lines.ToArray(); Message = '' }
+}
+
+# ---------------- LIVE LOGS ----------------
+
+# Child process with stdout and stderr read in blocks, without threads or events:
+# one ReadAsync() stays pending per stream and Receive-ProcessLine polls it. Lines
+# are split here, on "\n" only, so a lone "\r" stays in the line (Protect-LogLine
+# removes it). Arguments are joined with a space, so none may contain anything that
+# would need quoting; the file name is set separately and may contain spaces.
+function New-LineStream([IO.Stream]$Stream) {
+    $buffer = New-Object byte[] 65536
+    return @{
+        Stream = $Stream
+        Buffer = $buffer
+        Decoder = (New-Object System.Text.UTF8Encoding($false)).GetDecoder()
+        Partial = New-Object System.Text.StringBuilder
+        Text = New-Object System.Text.StringBuilder
+        Chars = New-Object char[] ($buffer.Length + 16)
+        Task = $Stream.ReadAsync($buffer, 0, $buffer.Length)
+        Done = $false
+    }
+}
+
+# \z, not $: "$" would also accept a trailing newline
+$script:SafeArgumentPattern = '^[A-Za-z0-9_.:/\\=-]+\z'
+
+function Start-LineProcess([string]$FileName, [string[]]$Arguments) {
+    foreach ($a in $Arguments) {
+        if ($a -cnotmatch $script:SafeArgumentPattern) { throw "Error: unsafe argument for the engine: $a" }
+    }
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = $FileName
+    $info.Arguments = ($Arguments -join ' ')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $info.RedirectStandardInput = $true
+    $info.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $info.StandardErrorEncoding = New-Object System.Text.UTF8Encoding($false)
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $info
+    [void]$proc.Start()
+    # nothing is ever sent: the child sees an immediate end of input, like bash "< /dev/null"
+    $proc.StandardInput.Close()
+    return @{
+        Process = $proc
+        Out = (New-LineStream $proc.StandardOutput.BaseStream)
+        Err = (New-LineStream $proc.StandardError.BaseStream)
+        Ended = $false
+    }
+}
+
+# Completed lines since the last call (stdout, then stderr). When nothing is ready
+# it waits briefly for either stream, so a busy engine is not capped at one buffer
+# per call; the time and line caps keep the key check responsive.
+# A stream is finished when its read returns 0; Ended also needs the process gone.
+function Receive-ProcessLine([hashtable]$Handle) {
+    $lines = New-Object System.Collections.Generic.List[string]
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $progress = $true
+    while ($progress -and $clock.ElapsedMilliseconds -lt 50 -and $lines.Count -lt 20000) {
+        $progress = $false
+        foreach ($name in @('Out', 'Err')) {
+            $s = $Handle[$name]
+            if ($s.Done -or -not $s.Task.IsCompleted) { continue }
+            $progress = $true
+            $count = 0
+            try { $count = [int]$s.Task.Result } catch { $count = 0 }
+            if ($count -le 0) {
+                # end of stream: a last line without a newline is still a line
+                if ($s.Partial.Length -gt 0) { $lines.Add($s.Partial.ToString()); [void]$s.Partial.Clear() }
+                $s.Done = $true
+                continue
+            }
+            $decoded = $s.Decoder.GetChars($s.Buffer, 0, $count, $s.Chars, 0)
+            # method calls only: cmdlets such as New-Object cost more than the whole split
+            $parts = $s.Text.Clear().Append($s.Chars, 0, $decoded).ToString().Split([char]10)
+            $last = $parts.Length - 1
+            if ($last -eq 0) { [void]$s.Partial.Append($parts[0]) }
+            else {
+                $lines.Add($s.Partial.ToString() + $parts[0])
+                [void]$s.Partial.Clear()
+                if ($last -gt 1) { $lines.AddRange([string[]]$parts[1..($last - 1)]) }
+                [void]$s.Partial.Append($parts[$last])
+            }
+            try { $s.Task = $s.Stream.ReadAsync($s.Buffer, 0, $s.Buffer.Length) }
+            catch { $s.Done = $true }
+        }
+        if (-not $progress) {
+            $pending = New-Object System.Collections.Generic.List[System.Threading.Tasks.Task]
+            foreach ($name in @('Out', 'Err')) { if (-not $Handle[$name].Done) { $pending.Add($Handle[$name].Task) } }
+            if ($pending.Count -gt 0) {
+                $index = -1
+                # a pipe read can finish on another thread at any time: poll with a short timeout
+                try { $index = [System.Threading.Tasks.Task]::WaitAny($pending.ToArray(), 5) } catch { $index = 0 }
+                if ($index -ge 0) { $progress = $true }
+            }
+        }
+    }
+    if ($Handle.Out.Done -and $Handle.Err.Done -and $Handle.Process.HasExited) { $Handle.Ended = $true }
+    return [string[]]$lines.ToArray()
+}
+
+# Idempotent and never throws; nothing is left running.
+function Stop-LineProcess([hashtable]$Handle) {
+    $proc = $Handle.Process
+    if ($null -eq $proc) { return }
+    try {
+        if (-not $proc.HasExited) {
+            # it can exit between the check and the kill
+            try { $proc.Kill() } catch { }
+        }
+        [void]$proc.WaitForExit(2000)
+    }
+    catch { }
+    try { $proc.Dispose() } catch { }
+    $Handle.Process = $null
+}
+
+# Live follow (bash action_logs): q or ESC goes back, Ctrl+C too. The caller
+# invalidates its previous frame afterwards.
+function Show-LiveLogs([string]$EnginePath, [object]$Row) {
+    $item = $Row.Item
+    $rule = '-' * 60
+    $w = [Console]::Out
+    $w.Write($script:Esc + '[2J' + $script:Esc + '[H')
+    $w.Write($script:Bold + (Protect-LogLine "Logs of $($item.Name) ($($item.Id)) $($script:Sym.Dash) live follow") + $script:Reset + "`r`n")
+    $w.Write($script:Dim + 'q or ESC: back to the monitor   (L from the monitor: logs in a viewer, to scroll and search)' + $script:Reset + "`r`n")
+    $w.Write($rule + "`r`n")
+    $handle = Start-LineProcess $EnginePath ([string[]]@('logs', '-f', '--tail', '200', [string]$item.Id))
+    try {
+        while ($true) {
+            $text = New-Object System.Text.StringBuilder
+            foreach ($l in @(Receive-ProcessLine $handle)) { [void]$text.Append((Protect-LogLine $l)).Append("`r`n") }
+            if ($text.Length -gt 0) { $w.Write($text.ToString()) }
+            if ($handle.Ended) {
+                # container stopped or removed: wait for a key
+                $w.Write("`r`n" + $rule + "`r`n" + $script:Dim + 'Stream ended. Press any key to go back...' + $script:Reset)
+                [void][Console]::ReadKey($true)
+                return
+            }
+            Wait-KeyOrTimeout 100
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if (Test-InterruptKey $key) { return }
+                if ($key.Key -eq [ConsoleKey]::Escape -or $key.KeyChar -ceq 'q') { return }
+            }
+        }
+    }
+    finally { Stop-LineProcess $handle }
+}
+
+# ---------------- MAIN ----------------
+
+function Start-Kontop {
+    # fail fast: a non-terminating error must not leave the loop half-working
+    $ErrorActionPreference = 'Stop'
+    try {
+        $sort = Resolve-SortSetting ([string]$env:KONTOP_SORT)
+        $names = @('docker', 'podman')
+        if ($env:CONTAINER_ENGINE) { $names += [string]$env:CONTAINER_ENGINE }
+        # Application only: the refresher runspace would not see aliases or functions
+        $installed = @($names | Where-Object { $null -ne (Get-Command -Name $_ -CommandType Application -ErrorAction SilentlyContinue) })
+        $engine = Select-Engine ([string]$env:CONTAINER_ENGINE) $PSCommandPath ([string[]]$installed)
+        # every engine call uses this path: the name is only for what the user reads
+        $enginePath = Resolve-EnginePath $engine
+    }
+    catch {
+        [Console]::Error.WriteLine($_.Exception.Message)
+        return 1
+    }
+    if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) {
+        [Console]::Error.WriteLine('Error: an interactive terminal is required.')
+        return 1
+    }
+    $invoker = { param([string[]]$Arguments) Invoke-Engine $enginePath $Arguments }
+    $notReady = Test-EngineReady $engine $invoker
+    if ($notReady) {
+        [Console]::Error.WriteLine($notReady)
+        return 1
+    }
+    $cores = Get-CoreCount $invoker
+
+    $S = @{
+        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores
+        View = $null; Selected = 0; Offset = 0; CurKey = ''
+        Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
+        ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
+    }
+    $code = 0
+    $failure = $null
+    $saved = $null
+    $refresher = $null
+    try {
+        $saved = Enter-Tui
+        $refresher = Start-Refresher $engine $enginePath
+        $shared = $refresher.Shared
+        # at most ~1 s, so the list is already filled at the first draw
+        $wait = [Diagnostics.Stopwatch]::StartNew()
+        while ($shared.Version -eq 0 -and $wait.ElapsedMilliseconds -lt 1000) { Start-Sleep -Milliseconds 20 }
+
+        $prev = @()
+        $lastVersion = -1
+        $lastError = ''
+        $lastW = -1
+        $lastH = -1
+        $redraw = $true
+        :main while ($true) {
+            $now = [datetime]::Now
+            # Version first: a snapshot read after it is at least that new
+            $version = [int]$shared.Version
+            # a failed round does not bump Version, so the error is read every time
+            $err = [string]$shared.Error
+            if ($err -and $err -cne $lastError) {
+                $S.Msg = $err
+                $S.MsgTime = $now
+                $redraw = $true
+            }
+            $lastError = $err
+            $w = [Console]::WindowWidth
+            $h = [Math]::Max(1, [Console]::WindowHeight)
+            if ($w -ne $lastW -or $h -ne $lastH) {
+                # after a resize everything is rewritten
+                $prev = @()
+                $lastW = $w
+                $lastH = $h
+                $redraw = $true
+            }
+            if ($S.Msg -and ($now - $S.MsgTime).TotalSeconds -ge $script:MsgTtlSeconds) { $redraw = $true }
+            if ($version -ne $lastVersion -or $S.NeedView) {
+                $S.View = Get-ViewRows @($shared.Snapshot) $S.Filter $S.ShowAll $S.Group $S.Sort $S.SortRev
+                $keys = [string[]]@($S.View.Rows | ForEach-Object { [string]$_.Key })
+                $sel = Select-ViewRow $keys $S.CurKey $S.Selected
+                $S.Selected = $sel.Selected
+                $S.CurKey = $sel.CurKey
+                $S.NeedView = $false
+                $lastVersion = $version
+                $redraw = $true
+            }
+            if ($redraw) {
+                $lines = @(New-Frame $S $w $h $now)
+                # the frame has a minimum height; more lines than the window would scroll it
+                if ($lines.Count -gt $h) { $lines = @($lines[0..($h - 1)]) }
+                $out = Get-FrameDiff $lines $prev
+                if ($out) { [Console]::Out.Write($out) }
+                $prev = $lines
+                $redraw = $false
+            }
+
+            # up to 100 ms for a key, then every queued key before the next draw (keys held down)
+            Wait-KeyOrTimeout 100
+            while ([Console]::KeyAvailable) {
+                $cmd = Invoke-KeyCommand $S ([Console]::ReadKey($true))
+                $redraw = $true
+                switch ($cmd) {
+                    '' { }
+                    'quit' { $code = 0; break main }
+                    'interrupt' { $code = 130; break main }
+                    'help' {
+                        $k = Show-Help $S.Self
+                        if (Test-InterruptKey $k) { $code = 130; break main }
+                        # the help used the screen: every line is rewritten
+                        $prev = @()
+                    }
+                    { $_ -in 'startstop', 'restart', 'pause', 'kill', 'remove' } {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        $plan = Get-ActionPlan $cmd $rows[$S.Selected] @($shared.Snapshot)
+                        if ($plan.Message) {
+                            $S.Msg = $plan.Message
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        $confirmed = $plan.Prompts.Count -gt 0
+                        foreach ($q in $plan.Prompts) {
+                            $answer = Read-Confirmation $q $w $h
+                            if ($answer -eq 'interrupt') { $code = 130; break main }
+                            if ($answer -ne 'yes') { $confirmed = $false; break }
+                        }
+                        if ($confirmed) {
+                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                            $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments $invoker
+                            $S.MsgTime = [datetime]::Now
+                            # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
+                            Request-Refresh $refresher
+                        }
+                        # the prompt or the progress line used the last row
+                        $prev = @()
+                    }
+                    { $_ -in 'logview', 'inspect' } {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        $label = 'inspect'
+                        $kind = 'inspect'
+                        if ($cmd -eq 'logview') { $label = 'log'; $kind = 'logs' }
+                        if ($rows[$S.Selected].Kind -eq 'group') {
+                            $S.Msg = Get-GroupMessage $label
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        $item = $rows[$S.Selected].Item
+                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                        $source = Get-ViewerSource $kind ([string]$item.Id) $invoker
+                        if ($source.Message) {
+                            $S.Msg = $source.Message
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        else { Show-TextViewer ([string]$item.Name) $source.Lines ($cmd -eq 'logview') }
+                        # the viewer used the whole screen
+                        $prev = @()
+                    }
+                    'logs' {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        if ($rows[$S.Selected].Kind -eq 'group') {
+                            $S.Msg = Get-GroupMessage 'log'
+                            $S.MsgTime = [datetime]::Now
+                            break
+                        }
+                        try { Show-LiveLogs $enginePath $rows[$S.Selected] }
+                        catch {
+                            $S.Msg = Get-EngineFailure 'logs' ([pscustomobject]@{ Err = @($_.Exception.Message) })
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        # the log screen used the whole screen
+                        $prev = @()
+                    }
+                    'shell' {
+                        $rows = @($S.View.Rows)
+                        if ($rows.Count -eq 0) { break }
+                        try { Enter-ContainerShell $enginePath $rows[$S.Selected] $S }
+                        catch {
+                            $S.Msg = Get-EngineFailure 'shell' ([pscustomobject]@{ Err = @($_.Exception.Message) })
+                            $S.MsgTime = [datetime]::Now
+                        }
+                        # the shell used the whole screen
+                        $prev = @()
+                    }
+                }
+            }
+        }
+    }
+    catch { $failure = $_ }
+    finally {
+        # terminal first, like bash: stopping the refresher can wait for an engine round (1-2 s)
+        Exit-Tui $saved
+        Stop-Refresher $refresher
+    }
+    if ($null -ne $failure) {
+        # written after the restore, so it lands on the normal screen
+        $text = ConvertTo-PrintableAscii $failure.Exception.Message
+        if (-not $text.StartsWith('Error: ', [StringComparison]::Ordinal)) { $text = 'Error: ' + $text }
+        [Console]::Error.WriteLine($text)
+        return 1
+    }
+    return $code
+}
+
+if ($MyInvocation.InvocationName -ne '.') { exit (Start-Kontop) }
