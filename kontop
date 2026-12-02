@@ -240,35 +240,27 @@ fit() {
   if [[ "$3" == r ]]; then printf -v "$1" '%s' "${_fp}${_fs}"; else printf -v "$1" '%s' "${_fs}${_fp}"; fi
 }
 
-# Number of CPUs available to the containers. It must be asked to the engine:
-# with Docker Desktop or podman machine the containers run in a VM whose CPU
-# count differs from the host's. nproc/getconf remain as a fallback.
-detect_cores() {
-  local n
-  n=$("$ENGINE" info --format '{{.NCPU}}' 2>/dev/null) || n=""
-  if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
-    n=$("$ENGINE" info --format '{{.Host.CPUs}}' 2>/dev/null) || n=""
+# CPU count (CORES) and memory in bytes (MEM_TOTAL) as the engine sees them:
+# with Docker Desktop or podman machine the containers run in a VM that differs
+# from the host. Both fields come from one info call (each call takes about a
+# second); podman names them differently. A field that is not a positive
+# integer falls back: nproc/getconf for the CPUs, 0 for the memory (the MEM bar
+# then stays the sum of MEM%).
+detect_engine_info() {
+  local fmt out c m
+  CORES=0; MEM_TOTAL=0
+  for fmt in '{{.NCPU}} {{.MemTotal}}' '{{.Host.CPUs}} {{.Host.MemTotal}}'; do
+    (( CORES > 0 && MEM_TOTAL > 0 )) && break
+    out=$("$ENGINE" info --format "$fmt" 2>/dev/null) || continue
+    read -r c m <<< "$out"
+    (( CORES == 0 )) && [[ "$c" =~ ^[1-9][0-9]{0,5}$ ]] && CORES=$c
+    (( MEM_TOTAL == 0 )) && [[ "$m" =~ ^[1-9][0-9]{0,18}$ ]] && MEM_TOTAL=$m
+  done
+  if (( CORES == 0 )); then
+    c=$(nproc 2>/dev/null) || c=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || c=1
+    c=${c//[^0-9]/}; [[ -z "$c" || "$c" == 0 ]] && c=1
+    CORES=$c
   fi
-  if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
-    n=$(nproc 2>/dev/null) \
-      || n=$(getconf _NPROCESSORS_ONLN 2>/dev/null) \
-      || n=1
-    n=${n//[^0-9]/}; [[ -z "$n" || "$n" == 0 ]] && n=1
-  fi
-  printf '%s' "$n"
-}
-
-# Memory available to the containers in bytes, asked to the engine like the
-# CPUs (with Docker Desktop or podman machine it is the VM's); 0 if the engine
-# does not say, and the MEM bar then stays the sum of MEM%.
-detect_mem_total() {
-  local n
-  n=$("$ENGINE" info --format '{{.MemTotal}}' 2>/dev/null) || n=""
-  if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
-    n=$("$ENGINE" info --format '{{.Host.MemTotal}}' 2>/dev/null) || n=""
-  fi
-  [[ "$n" =~ ^[1-9][0-9]*$ ]] || n=0
-  printf '%s' "$n"
 }
 
 # Clock in seconds without forking: only time differences are needed, so
@@ -1400,8 +1392,7 @@ if ! engine_err=$("$ENGINE" ps -q 2>&1 >/dev/null); then
 fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
 
-CORES=$(detect_cores)
-MEM_TOTAL=$(detect_mem_total)
+detect_engine_info
 
 trap full_cleanup EXIT
 trap 'exit 130' INT

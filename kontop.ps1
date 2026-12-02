@@ -979,34 +979,26 @@ function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Insta
     throw "Error: neither 'podman' nor 'docker' found in PATH."
 }
 
-# Asks the engine for its CPU count: with Docker Desktop or podman machine the
-# containers run in a VM whose count differs from the host's.
-function Get-CoreCount([scriptblock]$Invoker) {
-    foreach ($field in @('{{.NCPU}}', '{{.Host.CPUs}}')) {
-        $r = & $Invoker @('info', '--format', $field)
-        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
-            $text = ([string]$r.Out[0]).Trim()
-            if ($text -match '^[1-9][0-9]*$') {
-                return [int]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
-            }
+# CPU count and memory in bytes as the engine sees them: with Docker Desktop or podman
+# machine the containers run in a VM that differs from the host. Both fields come from
+# one info call (each call takes about a second); podman names them differently.
+# A field that is not a positive integer falls back: host processors, memory 0.
+function Get-EngineInfo([scriptblock]$Invoker) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $cores = 0
+    $memTotal = [double]0
+    foreach ($format in @('{{.NCPU}} {{.MemTotal}}', '{{.Host.CPUs}} {{.Host.MemTotal}}')) {
+        if ($cores -gt 0 -and $memTotal -gt 0) { break }
+        $r = & $Invoker @('info', '--format', $format)
+        if ($r.ExitCode -ne 0 -or @($r.Out).Count -eq 0) { continue }
+        $parts = @(([string]$r.Out[0]).Trim() -split '\s+')
+        if ($cores -eq 0 -and $parts[0] -match '^[1-9][0-9]{0,5}$') { $cores = [int]::Parse($parts[0], $inv) }
+        if ($memTotal -eq 0 -and $parts.Count -gt 1 -and $parts[1] -match '^[1-9][0-9]*$') {
+            $memTotal = [double]::Parse($parts[1], $inv)
         }
     }
-    return [Environment]::ProcessorCount
-}
-
-# Memory available to the containers in bytes, asked to the engine like the CPUs
-# (with Docker Desktop or podman machine it is the VM's); 0 if the engine does not say.
-function Get-MemoryTotal([scriptblock]$Invoker) {
-    foreach ($field in @('{{.MemTotal}}', '{{.Host.MemTotal}}')) {
-        $r = & $Invoker @('info', '--format', $field)
-        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
-            $text = ([string]$r.Out[0]).Trim()
-            if ($text -match '^[1-9][0-9]*$') {
-                return [double]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
-            }
-        }
-    }
-    return [double]0
+    if ($cores -eq 0) { $cores = [Environment]::ProcessorCount }
+    return [pscustomobject]@{ Cores = $cores; MemTotal = $memTotal }
 }
 
 # The engine must answer BEFORE entering the interface: otherwise only an empty
@@ -1829,11 +1821,10 @@ function Start-Kontop {
         [Console]::Error.WriteLine($notReady)
         return 1
     }
-    $cores = Get-CoreCount $invoker
-    $memTotal = Get-MemoryTotal $invoker
+    $engineInfo = Get-EngineInfo $invoker
 
     $S = @{
-        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores; MemTotal = $memTotal
+        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $engineInfo.Cores; MemTotal = $engineInfo.MemTotal
         View = $null; Selected = 0; Offset = 0; CurKey = ''
         Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
         ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
