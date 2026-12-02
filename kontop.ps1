@@ -345,6 +345,10 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
             $s = $stats[$id]
             for ($i = 0; $i -lt 6; $i++) { $m[$i] = Get-SplitField $s ($i + 1) }
         }
+        $memUsage = Get-OrDash $m[2]
+        $memUsed = [double]0
+        $slash = $memUsage.IndexOf('/')
+        if ($slash -gt 0) { $memUsed = [Math]::Max([double]0, (ConvertTo-Bytes $memUsage.Substring(0, $slash))) }
         [pscustomobject]@{
             Name     = $name
             Id       = $id
@@ -352,7 +356,8 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
             Health   = Get-HealthStatus $state $status
             Cpu      = Get-OrDash $m[0]
             Mem      = Get-OrDash $m[1]
-            MemUsage = Get-OrDash $m[2]
+            MemUsage = Format-MemUsage $memUsage
+            MemUsed  = $memUsed
             Pids     = Get-OrDash $m[3]
             Net      = Get-OrDash $m[4]
             Block    = Get-OrDash $m[5]
@@ -449,7 +454,8 @@ $script:RefresherFunctions = @(
     'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
-    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine'
+    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
+    'Format-Bytes', 'Format-MemUsage'
 )
 
 # The runspace gets the function definitions as text, so no script file is
@@ -539,6 +545,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $groupActive = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     $totalCpu = [double]0
     $totalMem = [double]0
+    $totalMemUsed = [double]0
     $nTotal = 0
     $kept = New-Object System.Collections.Generic.List[object]
     $maxName = 0
@@ -550,6 +557,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         $nTotal++
         $totalCpu += ConvertTo-Number $r.Cpu
         $totalMem += ConvertTo-Number $r.Mem
+        $totalMemUsed += [double]$r.MemUsed
         $proj = [string]$r.Project
         if (-not $groupTotal.ContainsKey($proj)) { $groupTotal[$proj] = 0; $groupActive[$proj] = 0 }
         $groupTotal[$proj] = 1 + $groupTotal[$proj]
@@ -620,7 +628,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
 
     return [pscustomobject]@{
         Rows = $rows.ToArray(); NTotal = $nTotal; NShown = $kept.Count
-        TotalCpu = $totalCpu; TotalMem = $totalMem
+        TotalCpu = $totalCpu; TotalMem = $totalMem; TotalMemUsed = $totalMemUsed
         NameWidth = $nameWidth; PortsWidth = $portsWidth; ImageWidth = $imageWidth
     }
 }
