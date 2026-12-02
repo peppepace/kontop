@@ -32,6 +32,46 @@ function ConvertTo-Number([string]$Text) {
     return $n
 }
 
+# "190MiB" (docker, base 1024) or "1.2GB" (podman, base 1000) -> bytes; -1 if not readable.
+# Runs in the refresher runspace: no $script: variables.
+function ConvertTo-Bytes([string]$Text) {
+    $m = [regex]::Match($Text, '^\s*([0-9]+(?:[.,][0-9]+)?)\s*([A-Za-z]+)\s*$')
+    if (-not $m.Success) { return [double]-1 }
+    # case-sensitive: 'mb' (millibit) is not 'MB'
+    switch -CaseSensitive ($m.Groups[2].Value) {
+        'B' { $mult = 1 }
+        'KiB' { $mult = 1024 }
+        'MiB' { $mult = 1048576 }
+        'GiB' { $mult = 1073741824 }
+        'TiB' { $mult = 1099511627776 }
+        { $_ -ceq 'kB' -or $_ -ceq 'KB' } { $mult = 1000 }
+        'MB' { $mult = 1000000 }
+        'GB' { $mult = 1000000000 }
+        'TB' { $mult = 1000000000000 }
+        default { return [double]-1 }
+    }
+    $n = [double]::Parse($m.Groups[1].Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+    return [Math]::Round($n * $mult)
+}
+
+# htop style: K and M truncated (never "1024M"), G with one decimal.
+function Format-Bytes([double]$Bytes) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 1048576) { return ([Math]::Floor($Bytes / 1024)).ToString($inv) + 'K' }
+    if ($Bytes -lt 1073741824) { return ([Math]::Floor($Bytes / 1048576)).ToString($inv) + 'M' }
+    return ($Bytes / 1073741824).ToString('0.0', $inv) + 'G'
+}
+
+# "190MiB / 15.53GiB" -> "190M / 15.5G"; any other text is returned unchanged.
+function Format-MemUsage([string]$Text) {
+    $slash = $Text.IndexOf('/')
+    if ($slash -lt 0) { return $Text }
+    $used = ConvertTo-Bytes $Text.Substring(0, $slash)
+    $limit = ConvertTo-Bytes $Text.Substring($slash + 1)
+    if ($used -lt 0 -or $limit -lt 0) { return $Text }
+    return (Format-Bytes $used) + ' / ' + (Format-Bytes $limit)
+}
+
 # Truncates or pads Text to exactly Width characters.
 function Format-Fit([string]$Text, [int]$Width, [ValidateSet('l', 'r')][string]$Align) {
     if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
