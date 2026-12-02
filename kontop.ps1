@@ -682,10 +682,10 @@ $script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
 $script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
 
 # Columns in priority order; the first MinCols are always shown, the others only if they fit.
-$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'PORTS', 'UPTIME', 'MEM USAGE', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
-$script:ColW = @(18, 10, 9, 7, 7, 12, 7, 20, 5, 16, 18, 18)
-$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'r', 'l', 'r', 'l', 'l', 'l')
-$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'ports', 'uptime', 'memu', 'pids', 'image', 'net', 'blk')
+$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'MEM USAGE', 'PORTS', 'UPTIME', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
+$script:ColW = @(18, 10, 9, 7, 7, 15, 12, 7, 5, 16, 18, 18)
+$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'l', 'r', 'r', 'l', 'l', 'l')
+$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'memu', 'ports', 'uptime', 'pids', 'image', 'net', 'blk')
 $script:MinCols = 5
 $script:MsgTtlSeconds = 5
 
@@ -694,13 +694,14 @@ $script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 
     'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
     't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
 
-# htop-style bar: LABEL[||||||||          12.3%]
-function Format-Meter([string]$Label, [double]$Percent, [int]$Width) {
+# htop-style bar: LABEL[||||||||          12.3%], or LABEL[||||   2.3G/15.6G 12.3%] with a detail.
+function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$Detail = '') {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $pf = $Percent.ToString('0.0', $inv)
     if ($pf -notmatch '^[0-9]+\.[0-9]$') { $pf = '0.0' }
     $p = [int][Math]::Min([double]100, [Math]::Floor([double]::Parse($pf, $inv)))
     $pctLabel = $pf + '%'
+    if ($Detail) { $pctLabel = $Detail + ' ' + $pctLabel }
     $field = [Math]::Max(1, $Width - $pctLabel.Length - 1)
     $filled = [Math]::Min($field, [int][Math]::Floor($field * $p / 100))
     $color = $script:FgGreen
@@ -822,7 +823,15 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     $meterW = [Math]::Max(1, $cols - 6)
     $cores = [Math]::Max(1, [double]$S.Cores)
     $lines.Add((Format-Meter 'CPU ' ([double]$view.TotalCpu / $cores) $meterW))
-    $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+    if ([double]$S.MemTotal -gt 0) {
+        $memPct = [Math]::Min([double]100, 100 * [double]$view.TotalMemUsed / [double]$S.MemTotal)
+        $memDetail = (Format-Bytes ([double]$view.TotalMemUsed)) + '/' + (Format-Bytes ([double]$S.MemTotal))
+        $lines.Add((Format-Meter 'MEM ' $memPct $meterW $memDetail))
+    }
+    else {
+        # without the total, the sum of the per-container MEM% as before
+        $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+    }
 
     # Ascending for name, descending for the metrics; reversing swaps them.
     $ascending = ($S.Sort -eq 'name') -ne [bool]$S.SortRev
@@ -852,7 +861,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
 
     $widths = @($script:ColW)
     $widths[0] = $view.NameWidth
-    $widths[5] = $view.PortsWidth
+    $widths[6] = $view.PortsWidth
     $widths[9] = $view.ImageWidth
     $show = 0
     $used = 1
@@ -983,6 +992,21 @@ function Get-CoreCount([scriptblock]$Invoker) {
         }
     }
     return [Environment]::ProcessorCount
+}
+
+# Memory available to the containers in bytes, asked to the engine like the CPUs
+# (with Docker Desktop or podman machine it is the VM's); 0 if the engine does not say.
+function Get-MemoryTotal([scriptblock]$Invoker) {
+    foreach ($field in @('{{.MemTotal}}', '{{.Host.MemTotal}}')) {
+        $r = & $Invoker @('info', '--format', $field)
+        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
+            $text = ([string]$r.Out[0]).Trim()
+            if ($text -match '^[1-9][0-9]*$') {
+                return [double]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
+            }
+        }
+    }
+    return [double]0
 }
 
 # The engine must answer BEFORE entering the interface: otherwise only an empty
@@ -1806,9 +1830,10 @@ function Start-Kontop {
         return 1
     }
     $cores = Get-CoreCount $invoker
+    $memTotal = Get-MemoryTotal $invoker
 
     $S = @{
-        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores
+        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores; MemTotal = $memTotal
         View = $null; Selected = 0; Offset = 0; CurKey = ''
         Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
         ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
