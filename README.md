@@ -123,7 +123,7 @@ compose file is **not** honoured.
 
 ### Columns
 
-`NAME STATE HEALTH CPU% MEM% PORTS UPTIME MEM USAGE PIDS IMAGE NET I/O BLOCK I/O`
+`NAME STATE HEALTH CPU% MEM% MEM USAGE PORTS UPTIME PIDS IMAGE NET I/O BLOCK I/O`
 
 The first five are always shown; the others appear as the terminal gets wider.
 
@@ -131,8 +131,15 @@ The first five are always shown; the others appear as the terminal gets wider.
   the container), `8080→80` (different port), `127.0.0.1:8025` (bound to that
   address only).
 - **IMAGE** is the last component of the image name, without registry or digest.
+- **MEM%** and **MEM USAGE** are measured against the container's own memory
+  limit (the whole memory, when it has none). MEM USAGE is shortened to
+  `190M / 15.5G`.
 - The CPU meter is scaled on the number of CPUs reported by the engine, which
   on Docker Desktop and podman machine is the VM's, not the host's.
+- The memory meter shows the memory used by all containers against the memory
+  reported by the engine, for example `2.3G/15.6G 14.7%` (again the VM's on
+  Docker Desktop and podman machine). If the engine does not report it, the
+  meter shows the sum of MEM% instead.
 
 ## Windows (PowerShell)
 
