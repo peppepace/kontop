@@ -67,7 +67,10 @@ Or just copy the single `kontop` file wherever you need it and run it.
 ```sh
 kontop                            # docker if available, otherwise podman
 CONTAINER_ENGINE=podman kontop    # force an engine
+kontop --version                  # print the version and exit
 ```
+
+The version is also shown at the top of the help screen (`?`).
 
 If you use both engines, a symbolic link whose name starts with `p` prefers
 podman: `ln -s kontop ptop`, then run `ptop`.
@@ -123,7 +126,7 @@ compose file is **not** honoured.
 
 ### Columns
 
-`NAME STATE HEALTH CPU% MEM% PORTS UPTIME MEM USAGE PIDS IMAGE NET I/O BLOCK I/O`
+`NAME STATE HEALTH CPU% MEM% MEM USAGE PORTS UPTIME PIDS IMAGE NET I/O BLOCK I/O`
 
 The first five are always shown; the others appear as the terminal gets wider.
 
@@ -131,8 +134,15 @@ The first five are always shown; the others appear as the terminal gets wider.
   the container), `8080→80` (different port), `127.0.0.1:8025` (bound to that
   address only).
 - **IMAGE** is the last component of the image name, without registry or digest.
+- **MEM%** and **MEM USAGE** are measured against the container's own memory
+  limit (the whole memory, when it has none). MEM USAGE is shortened to
+  `190M / 15.5G`.
 - The CPU meter is scaled on the number of CPUs reported by the engine, which
   on Docker Desktop and podman machine is the VM's, not the host's.
+- The memory meter shows the memory used by all containers against the memory
+  reported by the engine, for example `2.3G/15.6G 14.7%` (again the VM's on
+  Docker Desktop and podman machine). If the engine does not report it, the
+  meter shows the sum of MEM% instead.
 
 ## Windows (PowerShell)
 
@@ -175,9 +185,9 @@ Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
 or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
 be allowed by whoever manages the policy.
 
-The environment variables, the keys, the columns and the groups are the same as
-described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the `VAR=value`
-prefix). The differences from the bash version:
+The environment variables, the keys, the columns, the groups and `--version` are
+the same as described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the
+`VAR=value` prefix). The differences from the bash version:
 
 - **Built-in viewer.** `L` (logs) and `i` (inspect) open a viewer inside
   kontop instead of `less`; nothing is written to disk. Keys: `↑` `↓` / `k` `j`

@@ -8,6 +8,9 @@
 # This file must stay pure ASCII: Windows PowerShell 5.1 reads scripts without
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
+# Same version as the bash script: keep the two in step.
+$script:KontopVersion = '1.1.0'
+
 $script:Sym = @{
     Up       = [string][char]0x25B2
     Down     = [string][char]0x25BC
@@ -30,6 +33,46 @@ function ConvertTo-Number([string]$Text) {
     # "." or "1.2.3" do not parse: treated like any other non-numeric value
     if (-not $ok) { return [double]0 }
     return $n
+}
+
+# "190MiB" (docker, base 1024) or "1.2GB" (podman, base 1000) -> bytes; -1 if not readable.
+# Runs in the refresher runspace: no $script: variables.
+function ConvertTo-Bytes([string]$Text) {
+    $m = [regex]::Match($Text, '^\s*([0-9]+(?:[.,][0-9]+)?)\s*([A-Za-z]+)\s*$')
+    if (-not $m.Success) { return [double]-1 }
+    # case-sensitive: 'mb' (millibit) is not 'MB'
+    switch -CaseSensitive ($m.Groups[2].Value) {
+        'B' { $mult = 1 }
+        'KiB' { $mult = 1024 }
+        'MiB' { $mult = 1048576 }
+        'GiB' { $mult = 1073741824 }
+        'TiB' { $mult = 1099511627776 }
+        { $_ -ceq 'kB' -or $_ -ceq 'KB' } { $mult = 1000 }
+        'MB' { $mult = 1000000 }
+        'GB' { $mult = 1000000000 }
+        'TB' { $mult = 1000000000000 }
+        default { return [double]-1 }
+    }
+    $n = [double]::Parse($m.Groups[1].Value.Replace(',', '.'), [Globalization.CultureInfo]::InvariantCulture)
+    return [Math]::Round($n * $mult)
+}
+
+# htop style: K and M truncated (never "1024M"), G with one decimal.
+function Format-Bytes([double]$Bytes) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    if ($Bytes -lt 1048576) { return ([Math]::Floor($Bytes / 1024)).ToString($inv) + 'K' }
+    if ($Bytes -lt 1073741824) { return ([Math]::Floor($Bytes / 1048576)).ToString($inv) + 'M' }
+    return ($Bytes / 1073741824).ToString('0.0', $inv) + 'G'
+}
+
+# "190MiB / 15.53GiB" -> "190M / 15.5G"; any other text is returned unchanged.
+function Format-MemUsage([string]$Text) {
+    $slash = $Text.IndexOf('/')
+    if ($slash -lt 0) { return $Text }
+    $used = ConvertTo-Bytes $Text.Substring(0, $slash)
+    $limit = ConvertTo-Bytes $Text.Substring($slash + 1)
+    if ($used -lt 0 -or $limit -lt 0) { return $Text }
+    return (Format-Bytes $used) + ' / ' + (Format-Bytes $limit)
 }
 
 # Truncates or pads Text to exactly Width characters.
@@ -305,6 +348,10 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
             $s = $stats[$id]
             for ($i = 0; $i -lt 6; $i++) { $m[$i] = Get-SplitField $s ($i + 1) }
         }
+        $memUsage = Get-OrDash $m[2]
+        $memUsed = [double]0
+        $slash = $memUsage.IndexOf('/')
+        if ($slash -gt 0) { $memUsed = [Math]::Max([double]0, (ConvertTo-Bytes $memUsage.Substring(0, $slash))) }
         [pscustomobject]@{
             Name     = $name
             Id       = $id
@@ -312,7 +359,8 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
             Health   = Get-HealthStatus $state $status
             Cpu      = Get-OrDash $m[0]
             Mem      = Get-OrDash $m[1]
-            MemUsage = Get-OrDash $m[2]
+            MemUsage = Format-MemUsage $memUsage
+            MemUsed  = $memUsed
             Pids     = Get-OrDash $m[3]
             Net      = Get-OrDash $m[4]
             Block    = Get-OrDash $m[5]
@@ -409,7 +457,8 @@ $script:RefresherFunctions = @(
     'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
-    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine'
+    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
+    'Format-Bytes', 'Format-MemUsage'
 )
 
 # The runspace gets the function definitions as text, so no script file is
@@ -499,6 +548,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $groupActive = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     $totalCpu = [double]0
     $totalMem = [double]0
+    $totalMemUsed = [double]0
     $nTotal = 0
     $kept = New-Object System.Collections.Generic.List[object]
     $maxName = 0
@@ -510,6 +560,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         $nTotal++
         $totalCpu += ConvertTo-Number $r.Cpu
         $totalMem += ConvertTo-Number $r.Mem
+        $totalMemUsed += [double]$r.MemUsed
         $proj = [string]$r.Project
         if (-not $groupTotal.ContainsKey($proj)) { $groupTotal[$proj] = 0; $groupActive[$proj] = 0 }
         $groupTotal[$proj] = 1 + $groupTotal[$proj]
@@ -580,7 +631,7 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
 
     return [pscustomobject]@{
         Rows = $rows.ToArray(); NTotal = $nTotal; NShown = $kept.Count
-        TotalCpu = $totalCpu; TotalMem = $totalMem
+        TotalCpu = $totalCpu; TotalMem = $totalMem; TotalMemUsed = $totalMemUsed
         NameWidth = $nameWidth; PortsWidth = $portsWidth; ImageWidth = $imageWidth
     }
 }
@@ -634,10 +685,10 @@ $script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
 $script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
 
 # Columns in priority order; the first MinCols are always shown, the others only if they fit.
-$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'PORTS', 'UPTIME', 'MEM USAGE', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
-$script:ColW = @(18, 10, 9, 7, 7, 12, 7, 20, 5, 16, 18, 18)
-$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'r', 'l', 'r', 'l', 'l', 'l')
-$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'ports', 'uptime', 'memu', 'pids', 'image', 'net', 'blk')
+$script:ColHdr = @('NAME', 'STATE', 'HEALTH', 'CPU%', 'MEM%', 'MEM USAGE', 'PORTS', 'UPTIME', 'PIDS', 'IMAGE', 'NET I/O', 'BLOCK I/O')
+$script:ColW = @(18, 10, 9, 7, 7, 15, 12, 7, 5, 16, 18, 18)
+$script:ColAln = @('l', 'l', 'l', 'r', 'r', 'l', 'l', 'r', 'r', 'l', 'l', 'l')
+$script:ColKey = @('name', 'state', 'health', 'cpu', 'mem', 'memu', 'ports', 'uptime', 'pids', 'image', 'net', 'blk')
 $script:MinCols = 5
 $script:MsgTtlSeconds = 5
 
@@ -646,13 +697,14 @@ $script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 
     'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
     't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
 
-# htop-style bar: LABEL[||||||||          12.3%]
-function Format-Meter([string]$Label, [double]$Percent, [int]$Width) {
+# htop-style bar: LABEL[||||||||          12.3%], or LABEL[||||   2.3G/15.6G 12.3%] with a detail.
+function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$Detail = '') {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     $pf = $Percent.ToString('0.0', $inv)
     if ($pf -notmatch '^[0-9]+\.[0-9]$') { $pf = '0.0' }
     $p = [int][Math]::Min([double]100, [Math]::Floor([double]::Parse($pf, $inv)))
     $pctLabel = $pf + '%'
+    if ($Detail) { $pctLabel = $Detail + ' ' + $pctLabel }
     $field = [Math]::Max(1, $Width - $pctLabel.Length - 1)
     $filled = [Math]::Min($field, [int][Math]::Floor($field * $p / 100))
     $color = $script:FgGreen
@@ -774,7 +826,15 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     $meterW = [Math]::Max(1, $cols - 6)
     $cores = [Math]::Max(1, [double]$S.Cores)
     $lines.Add((Format-Meter 'CPU ' ([double]$view.TotalCpu / $cores) $meterW))
-    $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+    if ([double]$S.MemTotal -gt 0) {
+        $memPct = [Math]::Min([double]100, 100 * [double]$view.TotalMemUsed / [double]$S.MemTotal)
+        $memDetail = (Format-Bytes ([double]$view.TotalMemUsed)) + '/' + (Format-Bytes ([double]$S.MemTotal))
+        $lines.Add((Format-Meter 'MEM ' $memPct $meterW $memDetail))
+    }
+    else {
+        # without the total, the sum of the per-container MEM% as before
+        $lines.Add((Format-Meter 'MEM ' ([Math]::Min([double]$view.TotalMem, 100)) $meterW))
+    }
 
     # Ascending for name, descending for the metrics; reversing swaps them.
     $ascending = ($S.Sort -eq 'name') -ne [bool]$S.SortRev
@@ -804,7 +864,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
 
     $widths = @($script:ColW)
     $widths[0] = $view.NameWidth
-    $widths[5] = $view.PortsWidth
+    $widths[6] = $view.PortsWidth
     $widths[9] = $view.ImageWidth
     $show = 0
     $used = 1
@@ -827,7 +887,8 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if ($c -lt $show - 1) { [void]$hdr.Append(' '); $vis++ }
     }
     if ($cols -gt $vis) { [void]$hdr.Append(' ' * ($cols - $vis)) }
-    $lines.Add($script:BgGreen + $script:FgBlack + $script:Bold + $hdr.ToString() + $script:Reset)
+    # no bold on black: Windows Terminal shows bold black as grey, unreadable on green
+    $lines.Add($script:BgGreen + $script:FgBlack + $hdr.ToString() + $script:Reset)
 
     for ($i = 0; $i -lt $visible; $i++) {
         $idx = $offset + $i
@@ -839,7 +900,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
             $gname = [string]$row.Project
             if ($gname -eq '-') { $gname = '(no project)' }
             $cell = Format-Fit " $($script:Sym.Group) $gname  ($($row.Active)/$($row.Total) active)" $cols 'l'
-            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $script:Bold + $cell + $script:Reset) }
+            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $cell + $script:Reset) }
             else { $lines.Add($script:Bold + $cell + $script:Reset) }
             continue
         }
@@ -894,6 +955,16 @@ function Resolve-SortSetting([string]$Value) {
 }
 
 # Name the script was launched with, without path or extension, reduced to safe characters.
+# 'run', 'version', or the error text for anything else on the command line.
+function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
+    $list = @($Arguments)
+    if ($list.Count -eq 0) { return 'run' }
+    if ($list.Count -eq 1 -and $list[0] -ceq '--version') { return 'version' }
+    $bad = $list[0]
+    if ($list[0] -ceq '--version') { $bad = $list[1] }
+    return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version]"
+}
+
 function Get-SelfName([string]$ScriptName) {
     $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
     $self = $self -replace '[^A-Za-z0-9_-]', ''
@@ -922,19 +993,26 @@ function Select-Engine([string]$Requested, [string]$ScriptName, [string[]]$Insta
     throw "Error: neither 'podman' nor 'docker' found in PATH."
 }
 
-# Asks the engine for its CPU count: with Docker Desktop or podman machine the
-# containers run in a VM whose count differs from the host's.
-function Get-CoreCount([scriptblock]$Invoker) {
-    foreach ($field in @('{{.NCPU}}', '{{.Host.CPUs}}')) {
-        $r = & $Invoker @('info', '--format', $field)
-        if ($r.ExitCode -eq 0 -and @($r.Out).Count -gt 0) {
-            $text = ([string]$r.Out[0]).Trim()
-            if ($text -match '^[1-9][0-9]*$') {
-                return [int]::Parse($text, [Globalization.CultureInfo]::InvariantCulture)
-            }
+# CPU count and memory in bytes as the engine sees them: with Docker Desktop or podman
+# machine the containers run in a VM that differs from the host. Both fields come from
+# one info call (each call takes about a second); podman names them differently.
+# A field that is not a positive integer falls back: host processors, memory 0.
+function Get-EngineInfo([scriptblock]$Invoker) {
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $cores = 0
+    $memTotal = [double]0
+    foreach ($format in @('{{.NCPU}} {{.MemTotal}}', '{{.Host.CPUs}} {{.Host.MemTotal}}')) {
+        if ($cores -gt 0 -and $memTotal -gt 0) { break }
+        $r = & $Invoker @('info', '--format', $format)
+        if ($r.ExitCode -ne 0 -or @($r.Out).Count -eq 0) { continue }
+        $parts = @(([string]$r.Out[0]).Trim() -split '\s+')
+        if ($cores -eq 0 -and $parts[0] -match '^[1-9][0-9]{0,5}$') { $cores = [int]::Parse($parts[0], $inv) }
+        if ($memTotal -eq 0 -and $parts.Count -gt 1 -and $parts[1] -match '^[1-9][0-9]*$') {
+            $memTotal = [double]::Parse($parts[1], $inv)
         }
     }
-    return [Environment]::ProcessorCount
+    if ($cores -eq 0) { $cores = [Environment]::ProcessorCount }
+    return [pscustomobject]@{ Cores = $cores; MemTotal = $memTotal }
 }
 
 # The engine must answer BEFORE entering the interface: otherwise only an empty
@@ -1090,7 +1168,7 @@ function Get-HelpLines([string]$Self) {
     $r = $script:Reset
     $d = $script:Dim
     return @(
-        "$b $Self $($script:Sym.Dash) keys$r"
+        "$b $Self $($script:KontopVersion) $($script:Sym.Dash) keys$r"
         ''
         "$b Navigation$r"
         "   $($script:Sym.KeyUp) $($script:Sym.KeyDown)  k j        previous / next row"
@@ -1757,10 +1835,10 @@ function Start-Kontop {
         [Console]::Error.WriteLine($notReady)
         return 1
     }
-    $cores = Get-CoreCount $invoker
+    $engineInfo = Get-EngineInfo $invoker
 
     $S = @{
-        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $cores
+        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $engineInfo.Cores; MemTotal = $engineInfo.MemTotal
         View = $null; Selected = 0; Offset = 0; CurKey = ''
         Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
         ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
@@ -1934,4 +2012,16 @@ function Start-Kontop {
     return $code
 }
 
-if ($MyInvocation.InvocationName -ne '.') { exit (Start-Kontop) }
+if ($MyInvocation.InvocationName -ne '.') {
+    $self = Get-SelfName $PSCommandPath
+    $action = Get-CommandLineAction $args $self
+    if ($action -eq 'version') {
+        [Console]::Out.WriteLine("$self $($script:KontopVersion)")
+        exit 0
+    }
+    if ($action -ne 'run') {
+        [Console]::Error.WriteLine($action)
+        exit 2
+    }
+    exit (Start-Kontop)
+}
