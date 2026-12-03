@@ -8,6 +8,9 @@
 # This file must stay pure ASCII: Windows PowerShell 5.1 reads scripts without
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
+# Same version as the bash script: keep the two in step.
+$script:KontopVersion = '1.1.0'
+
 $script:Sym = @{
     Up       = [string][char]0x25B2
     Down     = [string][char]0x25BC
@@ -952,6 +955,16 @@ function Resolve-SortSetting([string]$Value) {
 }
 
 # Name the script was launched with, without path or extension, reduced to safe characters.
+# 'run', 'version', or the error text for anything else on the command line.
+function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
+    $list = @($Arguments)
+    if ($list.Count -eq 0) { return 'run' }
+    if ($list.Count -eq 1 -and $list[0] -ceq '--version') { return 'version' }
+    $bad = $list[0]
+    if ($list[0] -ceq '--version') { $bad = $list[1] }
+    return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version]"
+}
+
 function Get-SelfName([string]$ScriptName) {
     $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
     $self = $self -replace '[^A-Za-z0-9_-]', ''
@@ -1155,7 +1168,7 @@ function Get-HelpLines([string]$Self) {
     $r = $script:Reset
     $d = $script:Dim
     return @(
-        "$b $Self $($script:Sym.Dash) keys$r"
+        "$b $Self $($script:KontopVersion) $($script:Sym.Dash) keys$r"
         ''
         "$b Navigation$r"
         "   $($script:Sym.KeyUp) $($script:Sym.KeyDown)  k j        previous / next row"
@@ -1999,4 +2012,16 @@ function Start-Kontop {
     return $code
 }
 
-if ($MyInvocation.InvocationName -ne '.') { exit (Start-Kontop) }
+if ($MyInvocation.InvocationName -ne '.') {
+    $self = Get-SelfName $PSCommandPath
+    $action = Get-CommandLineAction $args $self
+    if ($action -eq 'version') {
+        [Console]::Out.WriteLine("$self $($script:KontopVersion)")
+        exit 0
+    }
+    if ($action -ne 'run') {
+        [Console]::Error.WriteLine($action)
+        exit 2
+    }
+    exit (Start-Kontop)
+}

@@ -56,6 +56,9 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
+# Same version as kontop.ps1: keep the two in step.
+KONTOP_VERSION="1.1.0"
+
 # Numbers (engine percentages, sort keys, totals) always use a decimal point.
 # With a decimal-comma locale (it_IT, de_DE...) printf '%f', 'sort -n' and awk
 # would read or write them differently, so LC_NUMERIC is pinned to C for the
@@ -956,7 +959,7 @@ show_help() {
   local b=$BOLD r=$RESET
   printf '%s' "${CLR_ALL}${HOME_}"
   printf '%s\n' \
-    "${b} ${SELF} — keys${r}" \
+    "${b} ${SELF} ${KONTOP_VERSION} — keys${r}" \
     "" \
     "${b} Navigation${r}" \
     "   ↑ ↓  k j        previous / next row" \
@@ -1343,6 +1346,19 @@ action_shell() {
 # safe characters (it ends up in the temporary file name).
 SELF=${0##*/}; SELF=${SELF%.sh}; SELF=${SELF//[^A-Za-z0-9_-]/}
 [[ -z "$SELF" ]] && SELF="kontop"
+
+# The only option is --version; it works without a terminal or an engine.
+if (( $# > 0 )); then
+  if [[ $# -eq 1 && "$1" == --version ]]; then
+    printf '%s\n' "${SELF} ${KONTOP_VERSION}"
+    exit 0
+  fi
+  bad=$1; [[ "$1" == --version ]] && bad=$2
+  # printable ASCII only: the text goes to the terminal (CWE-150)
+  bad=$(printf '%s' "$bad" | LC_ALL=C tr -cd '\040-\176')
+  printf '%s\n' "Error: unknown option '${bad}'. Usage: ${SELF} [--version]" >&2
+  exit 2
+fi
 
 # Initial sort key from the environment.
 sort_env=${KONTOP_SORT:-}
