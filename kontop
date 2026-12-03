@@ -40,7 +40,7 @@
 # the containers of the project; the commands go straight to the engine, so the
 # depends_on order is NOT honoured.
 #
-# Columns: NAME STATE HEALTH CPU% MEM% PORTS UPTIME MEM-USAGE PIDS IMAGE NET-I/O BLOCK-I/O.
+# Columns: NAME STATE HEALTH CPU% MEM% MEM-USAGE PORTS UPTIME PIDS IMAGE NET-I/O BLOCK-I/O.
 # PORTS lists only the ports published on the host: '8443' (same port in the
 # container), '8080→80' (different port), '127.0.0.1:8025' (only on that address).
 # IMAGE is the last component of the image name (no registry, no digest).
@@ -55,6 +55,9 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
   printf '%s\n' "Error: bash >= 3.2 is required (found ${BASH_VERSION})." >&2
   exit 1
 fi
+
+# Same version as kontop.ps1: keep the two in step.
+KONTOP_VERSION="1.1.0"
 
 # Numbers (engine percentages, sort keys, totals) always use a decimal point.
 # With a decimal-comma locale (it_IT, de_DE...) printf '%f', 'sort -n' and awk
@@ -106,6 +109,7 @@ REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
 declare -i TERM_UTF8=1
 declare -i NEED_REDRAW=0
 declare -i CORES=1
+declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
 declare -i last_update=0 now=0 FAST_UNTIL=0
 declare -i ALT_SCREEN=0 HAS_LESS=0
 declare -i LOG_TAIL=1000
@@ -157,11 +161,11 @@ stats_fmt() {
 # there is enough horizontal room. align: l=left, r=right.
 # The widths of NAME, PORTS and IMAGE adapt to the longest content, within
 # their respective minimum and maximum.
-declare -a COL_HDR=(NAME STATE HEALTH "CPU%" "MEM%" PORTS UPTIME "MEM USAGE" PIDS IMAGE "NET I/O" "BLOCK I/O")
-declare -a COL_W=(  18   10    9       7      7      12    7      20          5    16    18        18)
-declare -a COL_ALN=(l    l     l       r      r      l     r      l           r    l     l         l)
-declare -a COL_KEY=(name state health  cpu    mem    ports uptime memu        pids image net       blk)
-declare -i C_NAME=0 C_PORTS=5 C_IMAGE=9
+declare -a COL_HDR=(NAME STATE HEALTH "CPU%" "MEM%" "MEM USAGE" PORTS UPTIME PIDS IMAGE "NET I/O" "BLOCK I/O")
+declare -a COL_W=(  18   10    9       7      7      15          12    7      5    16    18        18)
+declare -a COL_ALN=(l    l     l       r      r      l           l     r      r    l     l         l)
+declare -a COL_KEY=(name state health  cpu    mem    memu        ports uptime pids image net       blk)
+declare -i C_NAME=0 C_PORTS=6 C_IMAGE=9
 declare -i MIN_COLS=5 NAME_MIN=12 NAME_MAX=40 PORTS_MIN=5 PORTS_MAX=36 IMAGE_MIN=5 IMAGE_MAX=28
 
 # Footer entries, in priority order: (key label)... On narrow terminals only
@@ -178,6 +182,54 @@ to_num() {
   R_NUM=$v
 }
 
+# mem_bytes TEXT — "190MiB" (docker, base 1024) or "1.2GB" (podman, base 1000)
+# to bytes in R_BYTES; -1 if not readable. Integer arithmetic only: it runs for
+# every container. At most 3 decimals are kept, so TiB values cannot overflow.
+mem_bytes() {
+  R_BYTES=-1
+  [[ "$1" =~ ^[[:space:]]*([0-9]+)([.,]([0-9]+))?[[:space:]]*([A-Za-z]+)[[:space:]]*$ ]] || return
+  local int=${BASH_REMATCH[1]} frac=${BASH_REMATCH[3]:0:3} unit=${BASH_REMATCH[4]}
+  local -i mult scale=1 i
+  case "$unit" in
+    B)     mult=1 ;;
+    KiB)   mult=1024 ;;
+    MiB)   mult=1048576 ;;
+    GiB)   mult=1073741824 ;;
+    TiB)   mult=1099511627776 ;;
+    kB|KB) mult=1000 ;;
+    MB)    mult=1000000 ;;
+    GB)    mult=1000000000 ;;
+    TB)    mult=1000000000000 ;;
+    *)     return ;;
+  esac
+  for (( i=0; i<${#frac}; i++ )); do scale=scale*10; done
+  # 10#: a leading zero must not be read as octal
+  R_BYTES=$(( ((10#$int * scale + 10#${frac:-0}) * mult + scale / 2) / scale ))
+}
+
+# fmt_bytes N — htop style in R_HUMAN: K and M truncated (never "1024M"),
+# G with one decimal.
+fmt_bytes() {
+  local -i n=$1 tenths
+  if (( n < 1048576 )); then R_HUMAN="$(( n / 1024 ))K"; return; fi
+  if (( n < 1073741824 )); then R_HUMAN="$(( n / 1048576 ))M"; return; fi
+  tenths=$(( (n * 10 + 536870912) / 1073741824 ))
+  R_HUMAN="$(( tenths / 10 )).$(( tenths % 10 ))G"
+}
+
+# fmt_memu TEXT — "190MiB / 15.53GiB" to "190M / 15.5G" in R_MEMU; any other
+# text is kept unchanged.
+fmt_memu() {
+  local used limit
+  R_MEMU=$1
+  [[ "$1" == */* ]] || return
+  mem_bytes "${1%%/*}"; used=$R_BYTES
+  mem_bytes "${1#*/}"; limit=$R_BYTES
+  (( used < 0 || limit < 0 )) && return
+  fmt_bytes "$used"; R_MEMU=$R_HUMAN
+  fmt_bytes "$limit"; R_MEMU+=" / $R_HUMAN"
+}
+
 # fit VAR WIDTH l|r TEXT — truncates or pads TEXT to WIDTH characters and
 # assigns it to VAR. It counts characters, not bytes (unlike printf '%-*s'),
 # so '→' and the like do not shift the columns.
@@ -191,22 +243,27 @@ fit() {
   if [[ "$3" == r ]]; then printf -v "$1" '%s' "${_fp}${_fs}"; else printf -v "$1" '%s' "${_fs}${_fp}"; fi
 }
 
-# Number of CPUs available to the containers. It must be asked to the engine:
-# with Docker Desktop or podman machine the containers run in a VM whose CPU
-# count differs from the host's. nproc/getconf remain as a fallback.
-detect_cores() {
-  local n
-  n=$("$ENGINE" info --format '{{.NCPU}}' 2>/dev/null) || n=""
-  if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
-    n=$("$ENGINE" info --format '{{.Host.CPUs}}' 2>/dev/null) || n=""
+# CPU count (CORES) and memory in bytes (MEM_TOTAL) as the engine sees them:
+# with Docker Desktop or podman machine the containers run in a VM that differs
+# from the host. Both fields come from one info call (each call takes about a
+# second); podman names them differently. A field that is not a positive
+# integer falls back: nproc/getconf for the CPUs, 0 for the memory (the MEM bar
+# then stays the sum of MEM%).
+detect_engine_info() {
+  local fmt out c m
+  CORES=0; MEM_TOTAL=0
+  for fmt in '{{.NCPU}} {{.MemTotal}}' '{{.Host.CPUs}} {{.Host.MemTotal}}'; do
+    (( CORES > 0 && MEM_TOTAL > 0 )) && break
+    out=$("$ENGINE" info --format "$fmt" 2>/dev/null) || continue
+    read -r c m <<< "$out"
+    (( CORES == 0 )) && [[ "$c" =~ ^[1-9][0-9]{0,5}$ ]] && CORES=$c
+    (( MEM_TOTAL == 0 )) && [[ "$m" =~ ^[1-9][0-9]{0,18}$ ]] && MEM_TOTAL=$m
+  done
+  if (( CORES == 0 )); then
+    c=$(nproc 2>/dev/null) || c=$(getconf _NPROCESSORS_ONLN 2>/dev/null) || c=1
+    c=${c//[^0-9]/}; [[ -z "$c" || "$c" == 0 ]] && c=1
+    CORES=$c
   fi
-  if ! [[ "$n" =~ ^[1-9][0-9]*$ ]]; then
-    n=$(nproc 2>/dev/null) \
-      || n=$(getconf _NPROCESSORS_ONLN 2>/dev/null) \
-      || n=1
-    n=${n//[^0-9]/}; [[ -z "$n" || "$n" == 0 ]] && n=1
-  fi
-  printf '%s' "$n"
 }
 
 # Clock in seconds without forking: only time differences are needed, so
@@ -519,12 +576,16 @@ update_stats() {
     while IFS= read -r line; do RAW+=("$line"); done < "$SNAP"
   fi
 
-  GRP_NAMES=(); GRP_N=(); GRP_ACT=(); NTOTAL=0
+  GRP_NAMES=(); GRP_N=(); GRP_ACT=(); NTOTAL=0; TOTAL_MEMU=0
   for line in "${RAW[@]}"; do
     [[ -z "$line" ]] && continue
     IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime proj <<< "$line"
     [[ -z "$name" || -z "$proj" ]] && continue
     NTOTAL+=1
+    # used memory of every container, including those hidden by the filter
+    if [[ "$memu" == */* ]]; then
+      mem_bytes "${memu%%/*}"; (( R_BYTES > 0 )) && TOTAL_MEMU+=R_BYTES
+    fi
     if ! grp_find "$proj"; then
       GRP_NAMES+=("$proj"); GRP_N+=(0); GRP_ACT+=(0)
       R_IDX=$(( ${#GRP_NAMES[@]} - 1 ))
@@ -637,13 +698,14 @@ update_stats() {
 # ---------------- UI COMPONENTS ----------------
 # htop-style bar: LABEL[||||||||          12.3%]
 draw_meter() {
-  local label=$1 pct=$2 width=$3
+  local label=$1 pct=$2 width=$3 detail=$4
   # $pct comes from awk already in the "12.3" form: no conversion in bash.
   local pf=$pct
   [[ "$pf" =~ ^[0-9]+\.[0-9]$ ]] || pf="0.0"
   local p=${pf%%.*}; p=${p//[^0-9]/}; [[ -z "$p" ]] && p=0
   (( p > 100 )) && p=100; (( p < 0 )) && p=0
   local pctlabel="${pf}%"
+  [[ -n "$detail" ]] && pctlabel="${detail} ${pctlabel}"
   local llen=${#pctlabel}
   local field=$(( width - llen - 1 )); (( field < 1 )) && field=1
   local filled=$(( field * p / 100 )); (( filled > field )) && filled=field
@@ -705,9 +767,18 @@ draw() {
   local meter_w=$(( cols - 6 ))
   local cpu_pct mem_pct
   cpu_pct=$(LC_ALL=C awk -v a="$TOTAL_CPU" -v b="$CORES" 'BEGIN{ if(b<1)b=1; printf "%.1f", a/b }')
-  mem_pct=$(LC_ALL=C awk -v m="$TOTAL_MEM" 'BEGIN{ if(m>100)m=100; printf "%.1f", m }')
   L+=("$(draw_meter 'CPU ' "$cpu_pct" "$meter_w")")
-  L+=("$(draw_meter 'MEM ' "$mem_pct" "$meter_w")")
+  if (( MEM_TOTAL > 0 )); then
+    local mem_detail
+    mem_pct=$(LC_ALL=C awk -v u="$TOTAL_MEMU" -v t="$MEM_TOTAL" 'BEGIN{ m=100*u/t; if(m>100)m=100; printf "%.1f", m }')
+    fmt_bytes "$TOTAL_MEMU"; mem_detail=$R_HUMAN
+    fmt_bytes "$MEM_TOTAL"; mem_detail+="/$R_HUMAN"
+    L+=("$(draw_meter 'MEM ' "$mem_pct" "$meter_w" "$mem_detail")")
+  else
+    # without the total, the sum of the per-container MEM% as before
+    mem_pct=$(LC_ALL=C awk -v m="$TOTAL_MEM" 'BEGIN{ if(m>100)m=100; printf "%.1f", m }')
+    L+=("$(draw_meter 'MEM ' "$mem_pct" "$meter_w")")
+  fi
 
   # Sort direction: ▲ ascending, ▼ descending.
   local arrow
@@ -769,7 +840,8 @@ draw() {
     printf -v cell '%*s' $(( cols - vis )) ''
     hdr+="$cell"
   fi
-  L+=("${BG_GREEN}${FG_BLACK}${BOLD}${hdr}${RESET}")
+  # no bold on black: Windows Terminal shows bold black as grey, unreadable on green
+  L+=("${BG_GREEN}${FG_BLACK}${hdr}${RESET}")
 
   # --- rows: containers and group headers ---
   local i idx line name id state health cpu mem memu pids net blk ports image uptime proj
@@ -789,7 +861,7 @@ draw() {
       [[ "$gname" == "-" ]] && gname="(no project)"
       fit cell "$cols" l " ▾ ${gname}  (${gact}/${gn} active)"
       if (( selected )); then
-        L+=("${BG_CYAN}${FG_BLACK}${BOLD}${cell}${RESET}")
+        L+=("${BG_CYAN}${FG_BLACK}${cell}${RESET}")
       else
         L+=("${BOLD}${cell}${RESET}")
       fi
@@ -805,7 +877,7 @@ draw() {
       case "$key" in
         name)   val=$name ;;   state)  val=$state ;;  health) val=$health ;;
         cpu)    val=$cpu ;;    mem)    val=$mem ;;    ports)  val=$ports ;;
-        uptime) val=$uptime ;; memu)   val=$memu ;;   pids)   val=$pids ;;
+        uptime) val=$uptime ;; memu)   fmt_memu "$memu"; val=$R_MEMU ;; pids) val=$pids ;;
         image)  val=$image ;;  net)    val=$net ;;    blk)    val=$blk ;;
         *)      val="" ;;
       esac
@@ -887,7 +959,7 @@ show_help() {
   local b=$BOLD r=$RESET
   printf '%s' "${CLR_ALL}${HOME_}"
   printf '%s\n' \
-    "${b} ${SELF} — keys${r}" \
+    "${b} ${SELF} ${KONTOP_VERSION} — keys${r}" \
     "" \
     "${b} Navigation${r}" \
     "   ↑ ↓  k j        previous / next row" \
@@ -1275,6 +1347,19 @@ action_shell() {
 SELF=${0##*/}; SELF=${SELF%.sh}; SELF=${SELF//[^A-Za-z0-9_-]/}
 [[ -z "$SELF" ]] && SELF="kontop"
 
+# The only option is --version; it works without a terminal or an engine.
+if (( $# > 0 )); then
+  if [[ $# -eq 1 && "$1" == --version ]]; then
+    printf '%s\n' "${SELF} ${KONTOP_VERSION}"
+    exit 0
+  fi
+  bad=$1; [[ "$1" == --version ]] && bad=$2
+  # printable ASCII only: the text goes to the terminal (CWE-150)
+  bad=$(printf '%s' "$bad" | LC_ALL=C tr -cd '\040-\176')
+  printf '%s\n' "Error: unknown option '${bad}'. Usage: ${SELF} [--version]" >&2
+  exit 2
+fi
+
 # Initial sort key from the environment.
 sort_env=${KONTOP_SORT:-}
 shopt -s nocasematch
@@ -1324,7 +1409,7 @@ if ! engine_err=$("$ENGINE" ps -q 2>&1 >/dev/null); then
 fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
 
-CORES=$(detect_cores)
+detect_engine_info
 
 trap full_cleanup EXIT
 trap 'exit 130' INT
