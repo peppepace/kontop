@@ -884,7 +884,8 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if ($c -lt $show - 1) { [void]$hdr.Append(' '); $vis++ }
     }
     if ($cols -gt $vis) { [void]$hdr.Append(' ' * ($cols - $vis)) }
-    $lines.Add($script:BgGreen + $script:FgBlack + $script:Bold + $hdr.ToString() + $script:Reset)
+    # no bold on black: Windows Terminal shows bold black as grey, unreadable on green
+    $lines.Add($script:BgGreen + $script:FgBlack + $hdr.ToString() + $script:Reset)
 
     for ($i = 0; $i -lt $visible; $i++) {
         $idx = $offset + $i
@@ -896,7 +897,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
             $gname = [string]$row.Project
             if ($gname -eq '-') { $gname = '(no project)' }
             $cell = Format-Fit " $($script:Sym.Group) $gname  ($($row.Active)/$($row.Total) active)" $cols 'l'
-            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $script:Bold + $cell + $script:Reset) }
+            if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $cell + $script:Reset) }
             else { $lines.Add($script:Bold + $cell + $script:Reset) }
             continue
         }

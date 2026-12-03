@@ -837,7 +837,8 @@ draw() {
     printf -v cell '%*s' $(( cols - vis )) ''
     hdr+="$cell"
   fi
-  L+=("${BG_GREEN}${FG_BLACK}${BOLD}${hdr}${RESET}")
+  # no bold on black: Windows Terminal shows bold black as grey, unreadable on green
+  L+=("${BG_GREEN}${FG_BLACK}${hdr}${RESET}")
 
   # --- rows: containers and group headers ---
   local i idx line name id state health cpu mem memu pids net blk ports image uptime proj
@@ -857,7 +858,7 @@ draw() {
       [[ "$gname" == "-" ]] && gname="(no project)"
       fit cell "$cols" l " ▾ ${gname}  (${gact}/${gn} active)"
       if (( selected )); then
-        L+=("${BG_CYAN}${FG_BLACK}${BOLD}${cell}${RESET}")
+        L+=("${BG_CYAN}${FG_BLACK}${cell}${RESET}")
       else
         L+=("${BOLD}${cell}${RESET}")
       fi
