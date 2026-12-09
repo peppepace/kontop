@@ -577,7 +577,8 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         if ($r.Image.Length -gt $maxImage) { $maxImage = $r.Image.Length }
         $metric = [double]0
         if ($Sort -eq 'cpu') { $metric = ConvertTo-Number $r.Cpu }
-        elseif ($Sort -eq 'mem') { $metric = ConvertTo-Number $r.Mem }
+        # used bytes, not MEM%: MEM% is relative to each container's own limit
+        elseif ($Sort -eq 'mem') { $metric = [double]$r.MemUsed }
         $kept.Add([pscustomobject]@{ Item = $r; Metric = $metric })
     }
 
@@ -877,8 +878,11 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     $hdr = New-Object System.Text.StringBuilder
     [void]$hdr.Append(' ')
     $vis = 1
+    # the arrow goes on the column that decides the order: memory is sorted by MEM USAGE
+    $sortCol = $S.Sort
+    if ($sortCol -eq 'mem') { $sortCol = 'memu' }
     for ($c = 0; $c -lt $show; $c++) {
-        if ($script:ColKey[$c] -eq $S.Sort) {
+        if ($script:ColKey[$c] -eq $sortCol) {
             $cell = Format-Fit ($script:ColHdr[$c] + $arrow) $widths[$c] $script:ColAln[$c]
             [void]$hdr.Append($script:BgCyan).Append($cell).Append($script:BgGreen)
         }
@@ -1175,7 +1179,7 @@ function Get-HelpLines([string]$Self) {
         '   PgUp PgDn       page                  g G  Home End   top / bottom of the list'
         ''
         "$b View$r"
-        '   c  m  n         sort by CPU / MEM / name; the same key again reverses the order'
+        '   c  m  n         sort by CPU / memory used / name; the same key again reverses the order'
         '   /               filter on name and project (Enter applies, ESC cancels or clears)'
         '   a               show / hide stopped containers'
         '   t               group by compose project'
