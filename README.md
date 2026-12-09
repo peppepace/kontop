@@ -67,10 +67,13 @@ Or just copy the single `kontop` file wherever you need it and run it.
 ```sh
 kontop                            # docker if available, otherwise podman
 CONTAINER_ENGINE=podman kontop    # force an engine
-kontop --version                  # print the version and exit
+kontop --version                  # print the version and check for a newer one
 ```
 
-The version is also shown at the top of the help screen (`?`).
+The version is also shown at the top of the help screen (`?`). `--version`
+also asks GitHub for the latest release (so GitHub sees your IP address) and
+says on stderr whether a newer one exists; on Linux and macOS this needs `curl`
+or `wget`. kontop never contacts GitHub otherwise.
 
 If you use both engines, a symbolic link whose name starts with `p` prefers
 podman: `ln -s kontop ptop`, then run `ptop`.
