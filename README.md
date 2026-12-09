@@ -83,7 +83,7 @@ script with `sudo` to see root's containers.
 | Variable | Meaning |
 |---|---|
 | `CONTAINER_ENGINE` | Engine to use, regardless of the script name (e.g. `CONTAINER_ENGINE=podman kontop`). |
-| `KONTOP_SORT` | Initial sort key: `name` (default), `cpu` or `mem`. |
+| `KONTOP_SORT` | Initial sort key: `name` (default), `cpu` or `mem` (memory used). |
 
 ### Keys
 
@@ -92,7 +92,7 @@ script with `sudo` to see root's containers.
 | `↑` `↓` / `k` `j` | Previous / next row |
 | `PgUp` `PgDn` | Page up / down |
 | `g` `G` / `Home` `End` | Top / bottom of the list |
-| `c` `m` `n` | Sort by CPU / memory / name; press the same key again to reverse |
+| `c` `m` `n` | Sort by CPU / memory used / name; press the same key again to reverse |
 | `/` | Filter by name or project (`Enter` applies, `ESC` cancels or clears) |
 | `a` | Show / hide stopped containers |
 | `t` | Group by compose project |
