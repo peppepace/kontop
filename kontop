@@ -58,6 +58,8 @@ fi
 
 # Same version as kontop.ps1: keep the two in step.
 KONTOP_VERSION="1.1.0"
+RELEASES_API="https://api.github.com/repos/peppepace/kontop/releases/latest"
+RELEASES_PAGE="https://github.com/peppepace/kontop/releases/latest"
 
 # Numbers (engine percentages, sort keys, totals) always use a decimal point.
 # With a decimal-comma locale (it_IT, de_DE...) printf '%f', 'sort -n' and awk
@@ -381,6 +383,53 @@ parse_health() {
 
 # Exit code from the Status string of 'ps': "Exited (137) 6 days ago" -> 137;
 # -1 when there is no code in 0-255. Result in R_EXIT.
+# fetch_url URL — prints the body. curl or wget are optional: 2 when neither
+# is installed, 1 when the request fails (no network, timeout, HTTP error).
+fetch_url() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --max-time 5 "$1" 2>/dev/null || return 1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -qO- --timeout=5 "$1" 2>/dev/null || return 1
+  else
+    return 2
+  fi
+}
+
+# tag_name of the latest GitHub release in R_TAG ('' if not read), and how the
+# request went in R_FETCH: ok, failed or missing (no curl or wget).
+latest_release_tag() {
+  local body re='"tag_name"[[:space:]]*:[[:space:]]*"([^"]*)"'
+  local -i rc
+  R_TAG=""; R_FETCH=failed
+  body=$(fetch_url "$RELEASES_API"); rc=$?
+  if (( rc == 2 )); then R_FETCH=missing; return 0; fi
+  (( rc == 0 )) || return 0
+  R_FETCH=ok
+  [[ "$body" =~ $re ]] && R_TAG=${BASH_REMATCH[1]}
+  return 0
+}
+
+# update_message CURRENT TAG FETCH — one line about the latest release in R_MSG.
+# Only a tag like v1.2.0 is accepted, and only the rebuilt number is printed:
+# nothing from the response reaches the terminal as is.
+update_message() {
+  local tre='^v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$' cre='^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})$'
+  local -i a b c x y z
+  if [[ "$3" == missing ]]; then
+    R_MSG="Could not check for a newer version: curl or wget is needed."; return 0
+  fi
+  R_MSG="Could not check for a newer version."
+  [[ "$2" =~ $tre ]] || return 0
+  a=10#${BASH_REMATCH[1]}; b=10#${BASH_REMATCH[2]}; c=10#${BASH_REMATCH[3]}
+  [[ "$1" =~ $cre ]] || return 0
+  x=10#${BASH_REMATCH[1]}; y=10#${BASH_REMATCH[2]}; z=10#${BASH_REMATCH[3]}
+  if (( a > x || (a == x && (b > y || (b == y && c > z))) )); then
+    R_MSG="A newer version is available: ${a}.${b}.${c} - ${RELEASES_PAGE}"
+  else
+    R_MSG="This is the latest version."
+  fi
+}
+
 exit_code() {
   R_EXIT=-1
   local re='^Exited \(([0-9]{1,3})\)' n
@@ -1418,10 +1467,15 @@ action_shell() {
 SELF=${0##*/}; SELF=${SELF%.sh}; SELF=${SELF//[^A-Za-z0-9_-]/}
 [[ -z "$SELF" ]] && SELF="kontop"
 
-# The only option is --version; it works without a terminal or an engine.
+# The only option is --version; it works without a terminal or an engine and
+# also tells whether a newer release exists on GitHub.
 if (( $# > 0 )); then
   if [[ $# -eq 1 && "$1" == --version ]]; then
     printf '%s\n' "${SELF} ${KONTOP_VERSION}"
+    # on stderr: a script reading the version still gets only the version
+    latest_release_tag
+    update_message "$KONTOP_VERSION" "$R_TAG" "$R_FETCH"
+    printf '%s\n' "$R_MSG" >&2
     exit 0
   fi
   bad=$1; [[ "$1" == --version ]] && bad=$2
