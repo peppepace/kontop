@@ -118,6 +118,47 @@ function Get-HealthStatus([string]$State, [string]$Status) {
     return '-'
 }
 
+# "Exited (137) 6 days ago" -> 137; -1 when there is no code in 0-255.
+function Get-ExitCode([string]$Status) {
+    $m = [regex]::Match($Status, '^Exited \(([0-9]{1,3})\)')
+    if (-not $m.Success) { return -1 }
+    $n = [int]$m.Groups[1].Value
+    if ($n -gt 255) { return -1 }
+    return $n
+}
+
+# Text of the STATE column: why an exited container stopped. The state itself is not changed.
+function Get-StateText([string]$State, [int]$ExitCode, [bool]$OomKilled) {
+    if ($State -cne 'exited' -or $ExitCode -lt 0) { return $State }
+    if ($ExitCode -eq 137 -and $OomKilled) { return 'oom-killed' }
+    return "exited $ExitCode"
+}
+
+# Exit code 137 is a SIGKILL: out of memory, or docker kill / a stop that timed out. Only
+# inspect tells them apart, so it is asked once per stopped container, for all the new
+# ones in one call; a container that is no longer stopped with 137 leaves the cache.
+# Runs in the refresher runspace: no $script: variables.
+function Update-OomCache([hashtable]$Cache, [string[]]$PsLines, [scriptblock]$Invoker) {
+    $tab = [char]9
+    $killed = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $PsLines) {
+        $f = (Remove-ControlChar $raw).Split($tab, 7)
+        $id = Get-SplitField $f 0
+        if ($id -eq '') { continue }
+        $status = Get-SplitField $f 3
+        if ($status.StartsWith('S:', [StringComparison]::Ordinal)) { $status = $status.Substring(2) }
+        if ((Get-NormalizedState (Get-SplitField $f 2)) -ceq 'exited' -and (Get-ExitCode $status) -eq 137) { $killed.Add($id) }
+    }
+    foreach ($id in @($Cache.Keys)) { if (-not $killed.Contains([string]$id)) { $Cache.Remove($id) } }
+    $new = @($killed | Where-Object { -not $Cache.ContainsKey($_) })
+    if ($new.Count -eq 0) { return }
+    try { $r = & $Invoker ([string[]](@('inspect', '--format', '{{.State.OOMKilled}}') + $new)) }
+    catch { return }
+    # a failed call (container removed meanwhile) caches nothing: it is asked again next round
+    if ($r.ExitCode -ne 0 -or @($r.Out).Count -ne $new.Count) { return }
+    for ($i = 0; $i -lt $new.Count; $i++) { $Cache[$new[$i]] = ([string]@($r.Out)[$i]).Trim() -ceq 'true' }
+}
+
 # "Up 5 minutes (healthy)" -> "5m", "Up About an hour" -> "1h"; '-' when not up.
 function Format-Uptime([string]$Status) {
     if (-not $Status.StartsWith('Up ', [StringComparison]::Ordinal)) { return '-' }
@@ -318,7 +359,7 @@ function Get-OrDash([string]$Text) {
 
 # Joins the 'ps' lines with the latest 'stats' lines by container ID: one row per container.
 # Emits the rows as a pipeline stream: callers wrap the call in @() to get an array.
-function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
+function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtable]$Oom = @{}) {
     $tab = [char]9
     # first line wins, like the first match in the bash version
     $stats = @{}
@@ -352,10 +393,14 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
         $memUsed = [double]0
         $slash = $memUsage.IndexOf('/')
         if ($slash -gt 0) { $memUsed = [Math]::Max([double]0, (ConvertTo-Bytes $memUsage.Substring(0, $slash))) }
+        $exitCode = -1
+        if ($state -ceq 'exited') { $exitCode = Get-ExitCode $status }
         [pscustomobject]@{
             Name     = $name
             Id       = $id
             State    = $state
+            ExitCode = $exitCode
+            StateText = Get-StateText $state $exitCode ($Oom[$id] -eq $true)
             Health   = Get-HealthStatus $state $status
             Cpu      = Get-OrDash $m[0]
             Mem      = Get-OrDash $m[1]
@@ -380,6 +425,7 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
         if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
         if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
         if (-not $Shared.ContainsKey('StatsLines')) { $Shared.StatsLines = @() }
+        if (-not $Shared.ContainsKey('Oom')) { $Shared.Oom = @{} }
 
         $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $Shared.PsLabel))
         $r = & $Invoker $psArgs
@@ -414,7 +460,8 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
             else { $Shared.StatsLines = @() }
         }
 
-        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines))
+        Update-OomCache $Shared.Oom $psLines $Invoker
+        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines) $Shared.Oom)
         $Shared.Version = 1 + [int]$Shared.Version
         $Shared.Error = $psError
     }
@@ -458,6 +505,7 @@ $script:RefresherFunctions = @(
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
     'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
+    'Get-ExitCode', 'Get-StateText', 'Update-OomCache',
     'Format-Bytes', 'Format-MemUsage'
 )
 
@@ -481,6 +529,7 @@ function Start-Refresher([string]$Engine, [string]$EnginePath, [int]$IntervalMs 
             PsLabel    = $true
             PidsField  = $pidsField
             StatsLines = @()
+            Oom        = @{}
             Version    = 0
         })
     $wake = New-Object Threading.AutoResetEvent -ArgumentList $false
@@ -762,7 +811,9 @@ function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
                 'running' { return $script:FgGreen }
                 { $_ -in @('restarting', 'created', 'stopping') } { return $script:FgYellow }
                 'paused' { return $script:Dim }
-                { $_ -in @('exited', 'dead') } { return $script:FgRed }
+                # a clean exit is not an error
+                'exited' { if ($Item.ExitCode -eq 0) { return $script:Dim }; return $script:FgRed }
+                'dead' { return $script:FgRed }
             }
             return ''
         }
@@ -787,7 +838,10 @@ function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
 function Get-ItemValue([object]$Item, [string]$Key) {
     switch ($Key) {
         'name' { return [string]$Item.Name }
-        'state' { return [string]$Item.State }
+        'state' {
+            if ($Item.StateText) { return [string]$Item.StateText }
+            return [string]$Item.State
+        }
         'health' { return [string]$Item.Health }
         'cpu' { return [string]$Item.Cpu }
         'mem' { return [string]$Item.Mem }

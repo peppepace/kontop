@@ -152,6 +152,7 @@ ps_fmt() {
 # makes the whole command fail, so the name is a variable and fetch_stats
 # switches to the other one if the first is rejected.
 PIDS_FIELD="PIDS"
+OOM_CACHE=""                       # refresher: " id=1 id=0 " OOM result of stopped containers (exit 137)
 stats_fmt() {
   printf '%s' "{{.ID}}"$'\t'"{{.CPUPerc}}"$'\t'"{{.MemPerc}}"$'\t'"{{.MemUsage}}"$'\t'"{{.${PIDS_FIELD}}}"$'\t'"{{.NetIO}}"$'\t'"{{.BlockIO}}"
 }
@@ -331,8 +332,8 @@ full_cleanup() {
 # in a shared /tmp (CWE-377, CWE-59). The swap is done with 'mv' so that the
 # main loop always reads the snapshot atomically.
 #
-# Snapshot: one TSV line per container, 14 fields:
-#   name id state health cpu mem memusage pids netio blockio ports image uptime project
+# Snapshot: one TSV line per container, 15 fields:
+#   name id state health cpu mem memusage pids netio blockio ports image uptime statetext project
 # No field is ever empty ('-' takes its place), for the same reason as the
 # prefixes in the 'ps' format. The project is always the LAST field.
 
@@ -376,6 +377,65 @@ parse_health() {
     *'(unhealthy)'*)                      R_HEALTH="unhealthy" ;;
     *'(health: starting)'*|*'(starting)'*) R_HEALTH="starting" ;;
   esac
+}
+
+# Exit code from the Status string of 'ps': "Exited (137) 6 days ago" -> 137;
+# -1 when there is no code in 0-255. Result in R_EXIT.
+exit_code() {
+  R_EXIT=-1
+  local re='^Exited \(([0-9]{1,3})\)' n
+  [[ "$1" =~ $re ]] || return 0
+  n=$(( 10#${BASH_REMATCH[1]} ))
+  (( n <= 255 )) && R_EXIT=$n
+  return 0
+}
+
+# Text of the STATE column: why an exited container stopped (the state itself
+# is not changed). $1 state, $2 status, $3 id. Result in R_STEXT.
+state_text() {
+  R_STEXT=$1
+  [[ "$1" == exited ]] || return 0
+  exit_code "$2"
+  (( R_EXIT < 0 )) && return 0
+  if (( R_EXIT == 137 )) && [[ "$OOM_CACHE" == *" $3=1 "* ]]; then
+    R_STEXT="oom-killed"
+  else
+    R_STEXT="exited $R_EXIT"
+  fi
+}
+
+# Exit code 137 is a SIGKILL: out of memory, or docker kill / a stop that timed
+# out. Only inspect tells them apart, so it is asked once per stopped container,
+# for all the new ones in one call. OOM_CACHE (" id=1 id=0 ") lives in the
+# refresher; a container no longer stopped with 137 leaves it. $1: 'ps' output.
+update_oom_cache() {
+  local id name state status rest killed=" " keep=" " c out
+  local -a new=() res=()
+  local -i i
+  while IFS=$'\t' read -r id name state status rest; do
+    [[ -z "$id" ]] && continue
+    norm_state "$state"
+    [[ "$R_STATE" == exited ]] || continue
+    exit_code "${status#S:}"
+    (( R_EXIT == 137 )) || continue
+    killed+="$id "
+    [[ "$OOM_CACHE" == *" $id="* ]] || new+=("$id")
+  done <<< "$1"
+  # read -a splits without file name expansion: an entry is never taken as a glob
+  local -a entries=()
+  read -ra entries <<< "$OOM_CACHE"
+  for c in ${entries[@]+"${entries[@]}"}; do
+    [[ "$killed" == *" ${c%%=*} "* ]] && keep+="$c "
+  done
+  OOM_CACHE=$keep
+  (( ${#new[@]} == 0 )) && return 0
+  # a failed call (container removed meanwhile) caches nothing: asked again next round
+  out=$("$ENGINE" inspect --format '{{.State.OOMKilled}}' "${new[@]}" 2>/dev/null) || return 0
+  while IFS= read -r c; do res+=("$c"); done <<< "$out"
+  (( ${#res[@]} == ${#new[@]} )) || return 0
+  for (( i=0; i<${#new[@]}; i++ )); do
+    if [[ "${res[i]}" == true ]]; then OOM_CACHE+="${new[i]}=1 "; else OOM_CACHE+="${new[i]}=0 "; fi
+  done
 }
 
 # Uptime in compact form, from the Status string of 'ps':
@@ -487,6 +547,7 @@ emit_snapshot() {
   # Nothing coming from the engine may carry control characters to the screen
   # (CWE-150): they are removed here, once, for every field of the list.
   ps_out=$(printf '%s' "$ps_out" | LC_ALL=C tr -d '\000-\010\013-\037\177')
+  update_oom_cache "$ps_out"
 
   # Metrics are looked up by ID in the 'stats' text (lines "id<TAB>cpu<TAB>..."),
   # delimited by newlines: a single expansion per container, no maps.
@@ -501,6 +562,7 @@ emit_snapshot() {
     format_ports "$cports"
     fmt_image "$image"
     R_UPTIME="-"; is_active "$R_STATE" && fmt_uptime "$cstatus"
+    state_text "$R_STATE" "$cstatus" "$id"
     # The label is free text chosen by whoever creates the container: only
     # harmless characters are kept, so it can alter neither the snapshot nor the terminal.
     cproj=${cproj//[^A-Za-z0-9_.-]/_}; [[ -z "$cproj" ]] && cproj="-"
@@ -516,9 +578,9 @@ emit_snapshot() {
     else
       cpu="-"; mem="-"; memu="-"; pids="-"; net="-"; blk="-"
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$name" "$id" "$R_STATE" "$R_HEALTH" "${cpu:--}" "${mem:--}" "${memu:--}" "${pids:--}" \
-      "${net:--}" "${blk:--}" "$R_PORTS" "$R_IMAGE" "$R_UPTIME" "$cproj"
+      "${net:--}" "${blk:--}" "$R_PORTS" "$R_IMAGE" "$R_UPTIME" "$R_STEXT" "$cproj"
   done <<< "$ps_out"
 }
 
@@ -568,7 +630,7 @@ refresh_now() {
 # ---------------- DATA ----------------
 update_stats() {
   local -a keyed=() sorted=()
-  local line name id state health cpu mem memu pids net blk ports image uptime proj
+  local line name id state health cpu mem memu pids net blk ports image uptime stext proj
   local key gkey rest prev
   local -i maxname=0 maxports=0 maximage=0 i found=0 nomatch=0
   RAW=()
@@ -579,7 +641,7 @@ update_stats() {
   GRP_NAMES=(); GRP_N=(); GRP_ACT=(); NTOTAL=0; TOTAL_MEMU=0
   for line in "${RAW[@]}"; do
     [[ -z "$line" ]] && continue
-    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime proj <<< "$line"
+    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext proj <<< "$line"
     [[ -z "$name" || -z "$proj" ]] && continue
     NTOTAL+=1
     # used memory of every container, including those hidden by the filter
@@ -851,7 +913,7 @@ draw() {
   L+=("${BG_GREEN}${FG_BLACK}${hdr}${RESET}")
 
   # --- rows: containers and group headers ---
-  local i idx line name id state health cpu mem memu pids net blk ports image uptime proj
+  local i idx line name id state health cpu mem memu pids net blk ports image uptime stext proj
   local gname gn gact
   local rowstr selstr key val col hv selected
   for (( i=0; i<visible; i++ )); do
@@ -875,14 +937,14 @@ draw() {
       continue
     fi
 
-    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime proj <<< "$line"
+    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext proj <<< "$line"
     (( GROUP )) && name="  ${name}"
 
     rowstr=" "; selstr=" "
     for (( c=0; c<show; c++ )); do
       key=${COL_KEY[c]}; w=${COL_W[c]}; aln=${COL_ALN[c]}
       case "$key" in
-        name)   val=$name ;;   state)  val=$state ;;  health) val=$health ;;
+        name)   val=$name ;;   state)  val=${stext:-$state} ;;  health) val=$health ;;
         cpu)    val=$cpu ;;    mem)    val=$mem ;;    ports)  val=$ports ;;
         uptime) val=$uptime ;; memu)   fmt_memu "$memu"; val=$R_MEMU ;; pids) val=$pids ;;
         image)  val=$image ;;  net)    val=$net ;;    blk)    val=$blk ;;
@@ -907,7 +969,9 @@ draw() {
               running)                     col=$FG_GREEN ;;
               restarting|created|stopping) col=$FG_YELLOW ;;
               paused)                      col=$DIM ;;
-              exited|dead)                 col=$FG_RED ;;
+              # a clean exit is not an error
+              exited) if [[ "$stext" == "exited 0" ]]; then col=$DIM; else col=$FG_RED; fi ;;
+              dead)                        col=$FG_RED ;;
             esac ;;
           health)
             case "$health" in
