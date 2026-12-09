@@ -1040,20 +1040,32 @@ function Get-UpdateMessage([string]$Current, [string]$LatestTag) {
     return 'This is the latest version.'
 }
 
+# Body of a GET, or an exception. HttpClient, not Invoke-RestMethod: its timeout covers
+# the whole request, body included (-TimeoutSec does not limit a slow body), and the
+# body is capped at 1 MB.
+function Invoke-ReleaseRequest([string]$Url, [int]$TimeoutSec = 5) {
+    Add-Type -AssemblyName System.Net.Http
+    # Windows PowerShell 5.1 does not offer TLS 1.2 by default, and GitHub requires it
+    $saved = [Net.ServicePointManager]::SecurityProtocol
+    $client = New-Object System.Net.Http.HttpClient
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $saved -bor [Net.SecurityProtocolType]::Tls12
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        $client.MaxResponseContentBufferSize = 1048576
+        # GitHub refuses API requests without a User-Agent
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('kontop')
+        return $client.GetStringAsync($Url).GetAwaiter().GetResult()
+    }
+    finally {
+        $client.Dispose()
+        [Net.ServicePointManager]::SecurityProtocol = $saved
+    }
+}
+
 # tag_name of the latest GitHub release, '' on any failure (no network, timeout, rate
 # limit, odd answer). Fetch replaces the real call in the tests.
 function Get-LatestReleaseTag([scriptblock]$Fetch = $null) {
-    if ($null -eq $Fetch) {
-        $Fetch = {
-            # Windows PowerShell 5.1 does not offer TLS 1.2 by default, and GitHub requires it
-            $saved = [Net.ServicePointManager]::SecurityProtocol
-            try {
-                [Net.ServicePointManager]::SecurityProtocol = $saved -bor [Net.SecurityProtocolType]::Tls12
-                Invoke-RestMethod -Uri $script:ReleasesApi -TimeoutSec 5 -UseBasicParsing
-            }
-            finally { [Net.ServicePointManager]::SecurityProtocol = $saved }
-        }
-    }
+    if ($null -eq $Fetch) { $Fetch = { Invoke-ReleaseRequest $script:ReleasesApi 5 | ConvertFrom-Json } }
     try {
         $release = & $Fetch
         if ($null -eq $release -or $null -eq $release.PSObject.Properties['tag_name']) { return '' }
