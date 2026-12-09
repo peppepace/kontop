@@ -1023,6 +1023,45 @@ function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
     return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version]"
 }
 
+$script:ReleasesApi = 'https://api.github.com/repos/peppepace/kontop/releases/latest'
+$script:ReleasesPage = 'https://github.com/peppepace/kontop/releases/latest'
+
+# One line about the latest release. LatestTag is '' when it could not be read.
+# Only a tag like v1.2.0 is accepted, and only the rebuilt number is printed:
+# nothing from the response reaches the terminal as is.
+function Get-UpdateMessage([string]$Current, [string]$LatestTag) {
+    $could = 'Could not check for a newer version.'
+    $m = [regex]::Match($LatestTag, '^v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\z')
+    $c = [regex]::Match($Current, '^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\z')
+    if (-not $m.Success -or -not $c.Success) { return $could }
+    $latest = New-Object Version ([int]$m.Groups[1].Value), ([int]$m.Groups[2].Value), ([int]$m.Groups[3].Value)
+    $mine = New-Object Version ([int]$c.Groups[1].Value), ([int]$c.Groups[2].Value), ([int]$c.Groups[3].Value)
+    if ($latest -gt $mine) { return "A newer version is available: $latest - $($script:ReleasesPage)" }
+    return 'This is the latest version.'
+}
+
+# tag_name of the latest GitHub release, '' on any failure (no network, timeout, rate
+# limit, odd answer). Fetch replaces the real call in the tests.
+function Get-LatestReleaseTag([scriptblock]$Fetch = $null) {
+    if ($null -eq $Fetch) {
+        $Fetch = {
+            # Windows PowerShell 5.1 does not offer TLS 1.2 by default, and GitHub requires it
+            $saved = [Net.ServicePointManager]::SecurityProtocol
+            try {
+                [Net.ServicePointManager]::SecurityProtocol = $saved -bor [Net.SecurityProtocolType]::Tls12
+                Invoke-RestMethod -Uri $script:ReleasesApi -TimeoutSec 5 -UseBasicParsing
+            }
+            finally { [Net.ServicePointManager]::SecurityProtocol = $saved }
+        }
+    }
+    try {
+        $release = & $Fetch
+        if ($null -eq $release -or $null -eq $release.PSObject.Properties['tag_name']) { return '' }
+        return [string]$release.tag_name
+    }
+    catch { return '' }
+}
+
 function Get-SelfName([string]$ScriptName) {
     $self = ($ScriptName -replace '^.*[\\/]', '') -replace '(?i)\.ps1$', ''
     $self = $self -replace '[^A-Za-z0-9_-]', ''
@@ -2075,6 +2114,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $action = Get-CommandLineAction $args $self
     if ($action -eq 'version') {
         [Console]::Out.WriteLine("$self $($script:KontopVersion)")
+        # on stderr: a script reading the version still gets only the version
+        [Console]::Error.WriteLine((Get-UpdateMessage $script:KontopVersion (Get-LatestReleaseTag)))
         exit 0
     }
     if ($action -ne 'run') {
