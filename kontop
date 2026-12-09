@@ -57,7 +57,7 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
 fi
 
 # Same version as kontop.ps1: keep the two in step.
-KONTOP_VERSION="1.1.0"
+KONTOP_VERSION="1.2.0"
 RELEASES_API="https://api.github.com/repos/peppepace/kontop/releases/latest"
 RELEASES_PAGE="https://github.com/peppepace/kontop/releases/latest"
 
