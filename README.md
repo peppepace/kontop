@@ -19,7 +19,8 @@ binary to download and install, or needs a language runtime. This one is a
   PowerShell version needs only PowerShell.
 - **No daemon socket, no API client.** It only calls the `docker` or `podman`
   command line, so it works with whatever context, remote host and permissions
-  your CLI already has.
+  your CLI already has. The only other call is `kontop --version`, which asks
+  GitHub for the latest release.
 - **One script for both engines.** The same file drives docker and podman.
 - **Readable and hackable.** It is a plain script: you can read it before
   running it and adapt it in minutes.
@@ -29,8 +30,10 @@ binary to download and install, or needs a language runtime. This one is a
 - Live CPU and memory meters, plus per-container CPU%, MEM%, memory usage,
   PIDs, network and block I/O.
 - Published ports in compact form, health status, uptime and image name.
-- Sort by name, CPU or memory; the cursor follows the container when the list
-  is re-sorted.
+- Sort by name, CPU or memory used; the cursor follows the container when the
+  list is re-sorted.
+- Why a container stopped: its exit code, or `oom-killed` when it ran out of
+  memory.
 - Filter by container or project name as you type.
 - Group containers by compose project and start, stop or restart a whole stack.
 - Start, stop, restart, pause, kill and remove containers, each with a
@@ -38,6 +41,7 @@ binary to download and install, or needs a language runtime. This one is a
 - Live logs, logs in `less` (scroll and search), `inspect`, and a shell inside
   the container.
 - Flicker-free: only the lines that changed are redrawn.
+- `kontop --version` tells you whether a newer release is available.
 
 ## Requirements
 
@@ -47,6 +51,7 @@ On Linux and macOS (for Windows, see [Windows (PowerShell)](#windows-powershell)
 - docker or podman
 - `tput` (ncurses), `awk`, `sed`, `sort`, `cut`, `mkfifo`
 - optional: `less`, for scrollable logs and inspect
+- optional: `curl` or `wget`, for `--version` to check for a newer release
 
 All of these are part of a standard Linux or macOS installation.
 
