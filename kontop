@@ -332,7 +332,7 @@ full_cleanup() {
 # in a shared /tmp (CWE-377, CWE-59). The swap is done with 'mv' so that the
 # main loop always reads the snapshot atomically.
 #
-# Snapshot: one TSV line per container, 14 fields:
+# Snapshot: one TSV line per container, 15 fields:
 #   name id state health cpu mem memusage pids netio blockio ports image uptime statetext project
 # No field is ever empty ('-' takes its place), for the same reason as the
 # prefixes in the 'ps' format. The project is always the LAST field.
@@ -421,7 +421,10 @@ update_oom_cache() {
     killed+="$id "
     [[ "$OOM_CACHE" == *" $id="* ]] || new+=("$id")
   done <<< "$1"
-  for c in $OOM_CACHE; do
+  # read -a splits without file name expansion: an entry is never taken as a glob
+  local -a entries=()
+  read -ra entries <<< "$OOM_CACHE"
+  for c in ${entries[@]+"${entries[@]}"}; do
     [[ "$killed" == *" ${c%%=*} "* ]] && keep+="$c "
   done
   OOM_CACHE=$keep
