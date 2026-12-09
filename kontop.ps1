@@ -9,7 +9,7 @@
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
 # Same version as the bash script: keep the two in step.
-$script:KontopVersion = '1.1.0'
+$script:KontopVersion = '1.2.0'
 
 $script:Sym = @{
     Up       = [string][char]0x25B2
@@ -116,6 +116,47 @@ function Get-HealthStatus([string]$State, [string]$Status) {
     if ($Status.Contains('(unhealthy)')) { return 'unhealthy' }
     if ($Status.Contains('(health: starting)') -or $Status.Contains('(starting)')) { return 'starting' }
     return '-'
+}
+
+# "Exited (137) 6 days ago" -> 137; -1 when there is no code in 0-255.
+function Get-ExitCode([string]$Status) {
+    $m = [regex]::Match($Status, '^Exited \(([0-9]{1,3})\)')
+    if (-not $m.Success) { return -1 }
+    $n = [int]$m.Groups[1].Value
+    if ($n -gt 255) { return -1 }
+    return $n
+}
+
+# Text of the STATE column: why an exited container stopped. The state itself is not changed.
+function Get-StateText([string]$State, [int]$ExitCode, [bool]$OomKilled) {
+    if ($State -cne 'exited' -or $ExitCode -lt 0) { return $State }
+    if ($ExitCode -eq 137 -and $OomKilled) { return 'oom-killed' }
+    return "exited $ExitCode"
+}
+
+# Exit code 137 is a SIGKILL: out of memory, or docker kill / a stop that timed out. Only
+# inspect tells them apart, so it is asked once per stopped container, for all the new
+# ones in one call; a container that is no longer stopped with 137 leaves the cache.
+# Runs in the refresher runspace: no $script: variables.
+function Update-OomCache([hashtable]$Cache, [string[]]$PsLines, [scriptblock]$Invoker) {
+    $tab = [char]9
+    $killed = New-Object System.Collections.Generic.List[string]
+    foreach ($raw in $PsLines) {
+        $f = (Remove-ControlChar $raw).Split($tab, 7)
+        $id = Get-SplitField $f 0
+        if ($id -eq '') { continue }
+        $status = Get-SplitField $f 3
+        if ($status.StartsWith('S:', [StringComparison]::Ordinal)) { $status = $status.Substring(2) }
+        if ((Get-NormalizedState (Get-SplitField $f 2)) -ceq 'exited' -and (Get-ExitCode $status) -eq 137) { $killed.Add($id) }
+    }
+    foreach ($id in @($Cache.Keys)) { if (-not $killed.Contains([string]$id)) { $Cache.Remove($id) } }
+    $new = @($killed | Where-Object { -not $Cache.ContainsKey($_) })
+    if ($new.Count -eq 0) { return }
+    try { $r = & $Invoker ([string[]](@('inspect', '--format', '{{.State.OOMKilled}}') + $new)) }
+    catch { return }
+    # a failed call (container removed meanwhile) caches nothing: it is asked again next round
+    if ($r.ExitCode -ne 0 -or @($r.Out).Count -ne $new.Count) { return }
+    for ($i = 0; $i -lt $new.Count; $i++) { $Cache[$new[$i]] = ([string]@($r.Out)[$i]).Trim() -ceq 'true' }
 }
 
 # "Up 5 minutes (healthy)" -> "5m", "Up About an hour" -> "1h"; '-' when not up.
@@ -318,7 +359,7 @@ function Get-OrDash([string]$Text) {
 
 # Joins the 'ps' lines with the latest 'stats' lines by container ID: one row per container.
 # Emits the rows as a pipeline stream: callers wrap the call in @() to get an array.
-function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
+function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtable]$Oom = @{}) {
     $tab = [char]9
     # first line wins, like the first match in the bash version
     $stats = @{}
@@ -352,10 +393,14 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines) {
         $memUsed = [double]0
         $slash = $memUsage.IndexOf('/')
         if ($slash -gt 0) { $memUsed = [Math]::Max([double]0, (ConvertTo-Bytes $memUsage.Substring(0, $slash))) }
+        $exitCode = -1
+        if ($state -ceq 'exited') { $exitCode = Get-ExitCode $status }
         [pscustomobject]@{
             Name     = $name
             Id       = $id
             State    = $state
+            ExitCode = $exitCode
+            StateText = Get-StateText $state $exitCode ($Oom[$id] -eq $true)
             Health   = Get-HealthStatus $state $status
             Cpu      = Get-OrDash $m[0]
             Mem      = Get-OrDash $m[1]
@@ -380,6 +425,7 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
         if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
         if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
         if (-not $Shared.ContainsKey('StatsLines')) { $Shared.StatsLines = @() }
+        if (-not $Shared.ContainsKey('Oom')) { $Shared.Oom = @{} }
 
         $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $Shared.PsLabel))
         $r = & $Invoker $psArgs
@@ -414,7 +460,8 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
             else { $Shared.StatsLines = @() }
         }
 
-        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines))
+        Update-OomCache $Shared.Oom $psLines $Invoker
+        $Shared.Snapshot = @(ConvertTo-Snapshot $psLines @($Shared.StatsLines) $Shared.Oom)
         $Shared.Version = 1 + [int]$Shared.Version
         $Shared.Error = $psError
     }
@@ -458,6 +505,7 @@ $script:RefresherFunctions = @(
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
     'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
+    'Get-ExitCode', 'Get-StateText', 'Update-OomCache',
     'Format-Bytes', 'Format-MemUsage'
 )
 
@@ -481,6 +529,7 @@ function Start-Refresher([string]$Engine, [string]$EnginePath, [int]$IntervalMs 
             PsLabel    = $true
             PidsField  = $pidsField
             StatsLines = @()
+            Oom        = @{}
             Version    = 0
         })
     $wake = New-Object Threading.AutoResetEvent -ArgumentList $false
@@ -577,7 +626,8 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
         if ($r.Image.Length -gt $maxImage) { $maxImage = $r.Image.Length }
         $metric = [double]0
         if ($Sort -eq 'cpu') { $metric = ConvertTo-Number $r.Cpu }
-        elseif ($Sort -eq 'mem') { $metric = ConvertTo-Number $r.Mem }
+        # used bytes, not MEM%: MEM% is relative to each container's own limit
+        elseif ($Sort -eq 'mem') { $metric = [double]$r.MemUsed }
         $kept.Add([pscustomobject]@{ Item = $r; Metric = $metric })
     }
 
@@ -761,7 +811,9 @@ function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
                 'running' { return $script:FgGreen }
                 { $_ -in @('restarting', 'created', 'stopping') } { return $script:FgYellow }
                 'paused' { return $script:Dim }
-                { $_ -in @('exited', 'dead') } { return $script:FgRed }
+                # a clean exit is not an error
+                'exited' { if ($Item.ExitCode -eq 0) { return $script:Dim }; return $script:FgRed }
+                'dead' { return $script:FgRed }
             }
             return ''
         }
@@ -786,7 +838,10 @@ function Get-CellColor([string]$Key, [string]$Value, [object]$Item) {
 function Get-ItemValue([object]$Item, [string]$Key) {
     switch ($Key) {
         'name' { return [string]$Item.Name }
-        'state' { return [string]$Item.State }
+        'state' {
+            if ($Item.StateText) { return [string]$Item.StateText }
+            return [string]$Item.State
+        }
         'health' { return [string]$Item.Health }
         'cpu' { return [string]$Item.Cpu }
         'mem' { return [string]$Item.Mem }
@@ -877,8 +932,11 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     $hdr = New-Object System.Text.StringBuilder
     [void]$hdr.Append(' ')
     $vis = 1
+    # the arrow goes on the column that decides the order: memory is sorted by MEM USAGE
+    $sortCol = $S.Sort
+    if ($sortCol -eq 'mem') { $sortCol = 'memu' }
     for ($c = 0; $c -lt $show; $c++) {
-        if ($script:ColKey[$c] -eq $S.Sort) {
+        if ($script:ColKey[$c] -eq $sortCol) {
             $cell = Format-Fit ($script:ColHdr[$c] + $arrow) $widths[$c] $script:ColAln[$c]
             [void]$hdr.Append($script:BgCyan).Append($cell).Append($script:BgGreen)
         }
@@ -963,6 +1021,57 @@ function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
     $bad = $list[0]
     if ($list[0] -ceq '--version') { $bad = $list[1] }
     return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version]"
+}
+
+$script:ReleasesApi = 'https://api.github.com/repos/peppepace/kontop/releases/latest'
+$script:ReleasesPage = 'https://github.com/peppepace/kontop/releases/latest'
+
+# One line about the latest release. LatestTag is '' when it could not be read.
+# Only a tag like v1.2.0 is accepted, and only the rebuilt number is printed:
+# nothing from the response reaches the terminal as is.
+function Get-UpdateMessage([string]$Current, [string]$LatestTag) {
+    $could = 'Could not check for a newer version.'
+    $m = [regex]::Match($LatestTag, '^v([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\z')
+    $c = [regex]::Match($Current, '^([0-9]{1,9})\.([0-9]{1,9})\.([0-9]{1,9})\z')
+    if (-not $m.Success -or -not $c.Success) { return $could }
+    $latest = New-Object Version ([int]$m.Groups[1].Value), ([int]$m.Groups[2].Value), ([int]$m.Groups[3].Value)
+    $mine = New-Object Version ([int]$c.Groups[1].Value), ([int]$c.Groups[2].Value), ([int]$c.Groups[3].Value)
+    if ($latest -gt $mine) { return "A newer version is available: $latest - $($script:ReleasesPage)" }
+    return 'This is the latest version.'
+}
+
+# Body of a GET, or an exception. HttpClient, not Invoke-RestMethod: its timeout covers
+# the whole request, body included (-TimeoutSec does not limit a slow body), and the
+# body is capped at 1 MB.
+function Invoke-ReleaseRequest([string]$Url, [int]$TimeoutSec = 5) {
+    Add-Type -AssemblyName System.Net.Http
+    # Windows PowerShell 5.1 does not offer TLS 1.2 by default, and GitHub requires it
+    $saved = [Net.ServicePointManager]::SecurityProtocol
+    $client = New-Object System.Net.Http.HttpClient
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = $saved -bor [Net.SecurityProtocolType]::Tls12
+        $client.Timeout = [TimeSpan]::FromSeconds($TimeoutSec)
+        $client.MaxResponseContentBufferSize = 1048576
+        # GitHub refuses API requests without a User-Agent
+        $client.DefaultRequestHeaders.UserAgent.ParseAdd('kontop')
+        return $client.GetStringAsync($Url).GetAwaiter().GetResult()
+    }
+    finally {
+        $client.Dispose()
+        [Net.ServicePointManager]::SecurityProtocol = $saved
+    }
+}
+
+# tag_name of the latest GitHub release, '' on any failure (no network, timeout, rate
+# limit, odd answer). Fetch replaces the real call in the tests.
+function Get-LatestReleaseTag([scriptblock]$Fetch = $null) {
+    if ($null -eq $Fetch) { $Fetch = { Invoke-ReleaseRequest $script:ReleasesApi 5 | ConvertFrom-Json } }
+    try {
+        $release = & $Fetch
+        if ($null -eq $release -or $null -eq $release.PSObject.Properties['tag_name']) { return '' }
+        return [string]$release.tag_name
+    }
+    catch { return '' }
 }
 
 function Get-SelfName([string]$ScriptName) {
@@ -1175,7 +1284,7 @@ function Get-HelpLines([string]$Self) {
         '   PgUp PgDn       page                  g G  Home End   top / bottom of the list'
         ''
         "$b View$r"
-        '   c  m  n         sort by CPU / MEM / name; the same key again reverses the order'
+        '   c  m  n         sort by CPU / memory used / name; the same key again reverses the order'
         '   /               filter on name and project (Enter applies, ESC cancels or clears)'
         '   a               show / hide stopped containers'
         '   t               group by compose project'
@@ -2017,6 +2126,8 @@ if ($MyInvocation.InvocationName -ne '.') {
     $action = Get-CommandLineAction $args $self
     if ($action -eq 'version') {
         [Console]::Out.WriteLine("$self $($script:KontopVersion)")
+        # on stderr: a script reading the version still gets only the version
+        [Console]::Error.WriteLine((Get-UpdateMessage $script:KontopVersion (Get-LatestReleaseTag)))
         exit 0
     }
     if ($action -ne 'run') {

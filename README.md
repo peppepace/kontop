@@ -19,7 +19,8 @@ binary to download and install, or needs a language runtime. This one is a
   PowerShell version needs only PowerShell.
 - **No daemon socket, no API client.** It only calls the `docker` or `podman`
   command line, so it works with whatever context, remote host and permissions
-  your CLI already has.
+  your CLI already has. The only other call is `kontop --version`, which asks
+  GitHub for the latest release.
 - **One script for both engines.** The same file drives docker and podman.
 - **Readable and hackable.** It is a plain script: you can read it before
   running it and adapt it in minutes.
@@ -29,8 +30,10 @@ binary to download and install, or needs a language runtime. This one is a
 - Live CPU and memory meters, plus per-container CPU%, MEM%, memory usage,
   PIDs, network and block I/O.
 - Published ports in compact form, health status, uptime and image name.
-- Sort by name, CPU or memory; the cursor follows the container when the list
-  is re-sorted.
+- Sort by name, CPU or memory used; the cursor follows the container when the
+  list is re-sorted.
+- Why a container stopped: its exit code, or `oom-killed` when it ran out of
+  memory.
 - Filter by container or project name as you type.
 - Group containers by compose project and start, stop or restart a whole stack.
 - Start, stop, restart, pause, kill and remove containers, each with a
@@ -38,6 +41,7 @@ binary to download and install, or needs a language runtime. This one is a
 - Live logs, logs in `less` (scroll and search), `inspect`, and a shell inside
   the container.
 - Flicker-free: only the lines that changed are redrawn.
+- `kontop --version` tells you whether a newer release is available.
 
 ## Requirements
 
@@ -47,6 +51,7 @@ On Linux and macOS (for Windows, see [Windows (PowerShell)](#windows-powershell)
 - docker or podman
 - `tput` (ncurses), `awk`, `sed`, `sort`, `cut`, `mkfifo`
 - optional: `less`, for scrollable logs and inspect
+- optional: `curl` or `wget`, for `--version` to check for a newer release
 
 All of these are part of a standard Linux or macOS installation.
 
@@ -67,10 +72,13 @@ Or just copy the single `kontop` file wherever you need it and run it.
 ```sh
 kontop                            # docker if available, otherwise podman
 CONTAINER_ENGINE=podman kontop    # force an engine
-kontop --version                  # print the version and exit
+kontop --version                  # print the version and check for a newer one
 ```
 
-The version is also shown at the top of the help screen (`?`).
+The version is also shown at the top of the help screen (`?`). `--version`
+also asks GitHub for the latest release (so GitHub sees your IP address) and
+says on stderr whether a newer one exists; on Linux and macOS this needs `curl`
+or `wget`. kontop never contacts GitHub otherwise.
 
 If you use both engines, a symbolic link whose name starts with `p` prefers
 podman: `ln -s kontop ptop`, then run `ptop`.
@@ -83,7 +91,7 @@ script with `sudo` to see root's containers.
 | Variable | Meaning |
 |---|---|
 | `CONTAINER_ENGINE` | Engine to use, regardless of the script name (e.g. `CONTAINER_ENGINE=podman kontop`). |
-| `KONTOP_SORT` | Initial sort key: `name` (default), `cpu` or `mem`. |
+| `KONTOP_SORT` | Initial sort key: `name` (default), `cpu` or `mem` (memory used). |
 
 ### Keys
 
@@ -92,7 +100,7 @@ script with `sudo` to see root's containers.
 | `↑` `↓` / `k` `j` | Previous / next row |
 | `PgUp` `PgDn` | Page up / down |
 | `g` `G` / `Home` `End` | Top / bottom of the list |
-| `c` `m` `n` | Sort by CPU / memory / name; press the same key again to reverse |
+| `c` `m` `n` | Sort by CPU / memory used / name; press the same key again to reverse |
 | `/` | Filter by name or project (`Enter` applies, `ESC` cancels or clears) |
 | `a` | Show / hide stopped containers |
 | `t` | Group by compose project |
@@ -130,6 +138,9 @@ compose file is **not** honoured.
 
 The first five are always shown; the others appear as the terminal gets wider.
 
+- **STATE** of a stopped container shows its exit code, `exited 0` (dimmed: a
+  clean exit) or `exited 137`, and `oom-killed` when the engine reports that it
+  ran out of memory.
 - **PORTS** lists only the ports published on the host: `8443` (same port in
   the container), `8080→80` (different port), `127.0.0.1:8025` (bound to that
   address only).
