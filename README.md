@@ -130,6 +130,9 @@ compose file is **not** honoured.
 
 The first five are always shown; the others appear as the terminal gets wider.
 
+- **STATE** of a stopped container shows its exit code, `exited 0` (dimmed: a
+  clean exit) or `exited 137`, and `oom-killed` when the engine reports that it
+  ran out of memory.
 - **PORTS** lists only the ports published on the host: `8443` (same port in
   the container), `8080→80` (different port), `127.0.0.1:8025` (bound to that
   address only).
