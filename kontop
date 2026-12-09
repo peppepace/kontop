@@ -19,7 +19,7 @@
 # Keys:
 #   ↑/↓ or k/j  navigation         g / G    top / bottom of the list
 #   PgUp/PgDn   page               ? or h   help
-#   c / m / n   sort by CPU / MEM / name (press the same key again to reverse)
+#   c / m / n   sort by CPU / memory used / name (press the same key again to reverse)
 #   /           filter by name or project (Enter applies, ESC cancels/clears)
 #   a           show / hide stopped containers
 #   t           group by compose project
@@ -608,7 +608,11 @@ update_stats() {
     (( ${#image} > maximage )) && maximage=${#image}
     case "$SORT" in
       cpu)  to_num "$cpu"; key=$R_NUM ;;
-      mem)  to_num "$mem"; key=$R_NUM ;;
+      # used bytes, not MEM%: MEM% is relative to each container's own limit
+      mem)  key=0
+            if [[ "$memu" == */* ]]; then
+              mem_bytes "${memu%%/*}"; (( R_BYTES > 0 )) && key=$R_BYTES
+            fi ;;
       *)    key=$name ;;
     esac
     # With groups on, the project is the first key; containers without a
@@ -824,9 +828,12 @@ draw() {
   # --- column headers (the sort column is highlighted) ---
   local hdr=" " h w aln cell
   local -i vis=1
+  # the arrow goes on the column that decides the order: memory is sorted by MEM USAGE
+  local sortcol=$SORT
+  [[ "$sortcol" == mem ]] && sortcol=memu
   for (( c=0; c<show; c++ )); do
     h=${COL_HDR[c]}; w=${COL_W[c]}; aln=${COL_ALN[c]}
-    if [[ "${COL_KEY[c]}" == "$SORT" ]]; then
+    if [[ "${COL_KEY[c]}" == "$sortcol" ]]; then
       fit cell "$w" "$aln" "${h}${arrow}"
       hdr+="${BG_CYAN}${cell}${BG_GREEN}"
     else
@@ -966,7 +973,7 @@ show_help() {
     "   PgUp PgDn       page                  g G  Home End   top / bottom of the list" \
     "" \
     "${b} View${r}" \
-    "   c  m  n         sort by CPU / MEM / name; the same key again reverses the order" \
+    "   c  m  n         sort by CPU / memory used / name; the same key again reverses the order" \
     "   /               filter on name and project (Enter applies, ESC cancels or clears)" \
     "   a               show / hide stopped containers" \
     "   t               group by compose project" \
