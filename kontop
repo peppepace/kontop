@@ -702,8 +702,9 @@ start_refresher() {
   SNAP="${WORKDIR}/snapshot"
   {
     # SIGUSR1 (sent by refresh_now after an action) asks for an immediate
-    # snapshot: it interrupts the wait and writes the updated list right away
-    # with the previous metrics, without waiting for the 'stats' sampling.
+    # snapshot: it interrupts the one-second wait and writes the updated list
+    # right away with the previous metrics. While a 'stats' call is running,
+    # bash runs the trap only when that call has finished.
     # It starts with force=1: the list shows up at once, the metrics shortly after.
     force=1
     trap 'force=1' USR1
