@@ -1464,9 +1464,11 @@ function Get-EngineFailure([string]$Description, [object]$Result) {
     return "${Description}: FAILED $($script:Sym.Dash) $text"
 }
 
-# A coloured line on the last row of the window.
+# A coloured line on the last row of the window, in at most Width - 1 columns: the last
+# column stays free, so the line never wraps and the screen does not scroll.
 function Get-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
-    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    $max = [Math]::Max(1, $Width - 1)
+    if ($Text.Length -gt $max) { $Text = $Text.Substring(0, $max) }
     return $script:Esc + "[$Height;1H" + $Colour + $Text + $script:Reset + $script:ClrEol
 }
 
