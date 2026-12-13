@@ -57,7 +57,7 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
 fi
 
 # Same version as kontop.ps1: keep the two in step.
-KONTOP_VERSION="1.2.0"
+KONTOP_VERSION="1.3.0"
 RELEASES_API="https://api.github.com/repos/peppepace/kontop/releases/latest"
 RELEASES_PAGE="https://github.com/peppepace/kontop/releases/latest"
 
@@ -211,13 +211,17 @@ mem_bytes() {
 }
 
 # fmt_bytes N — htop style in R_HUMAN: K and M truncated (never "1024M"),
-# G with one decimal.
+# G and T with one decimal.
 fmt_bytes() {
   local -i n=$1 tenths
   if (( n < 1048576 )); then R_HUMAN="$(( n / 1024 ))K"; return; fi
   if (( n < 1073741824 )); then R_HUMAN="$(( n / 1048576 ))M"; return; fi
-  tenths=$(( (n * 10 + 536870912) / 1073741824 ))
-  R_HUMAN="$(( tenths / 10 )).$(( tenths % 10 ))G"
+  if (( n < 1099511627776 )); then
+    tenths=$(( (n * 10 + 536870912) / 1073741824 ))
+    R_HUMAN="$(( tenths / 10 )).$(( tenths % 10 ))G"; return
+  fi
+  tenths=$(( (n * 10 + 549755813888) / 1099511627776 ))
+  R_HUMAN="$(( tenths / 10 )).$(( tenths % 10 ))T"
 }
 
 # fmt_memu TEXT — "190MiB / 15.53GiB" to "190M / 15.5G" in R_MEMU; any other
@@ -1471,9 +1475,19 @@ action_shell() {
 SELF=${0##*/}; SELF=${SELF%.sh}; SELF=${SELF//[^A-Za-z0-9_-]/}
 [[ -z "$SELF" ]] && SELF="kontop"
 
-# The only option is --version; it works without a terminal or an engine and
-# also tells whether a newer release exists on GitHub.
+# Options: --version (also checks GitHub for a newer release) and --help/-h;
+# both work without a terminal or an engine.
 if (( $# > 0 )); then
+  if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
+    # the keys are in the help screen (?), not repeated here
+    printf '%s\n' "${SELF} ${KONTOP_VERSION} - interactive container monitor for docker and podman" "" \
+      "Usage: ${SELF} [--version | --help]" \
+      "  --version   print the version and check for a newer release" \
+      "  --help, -h  show this help" "" \
+      "Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem" \
+      "Inside ${SELF} press ? to see the keys."
+    exit 0
+  fi
   if [[ $# -eq 1 && "$1" == --version ]]; then
     printf '%s\n' "${SELF} ${KONTOP_VERSION}"
     # on stderr: a script reading the version still gets only the version
@@ -1482,10 +1496,10 @@ if (( $# > 0 )); then
     printf '%s\n' "$R_MSG" >&2
     exit 0
   fi
-  bad=$1; [[ "$1" == --version ]] && bad=$2
+  bad=$1; [[ "$1" == --version || "$1" == --help || "$1" == -h ]] && bad=$2
   # printable ASCII only: the text goes to the terminal (CWE-150)
   bad=$(printf '%s' "$bad" | LC_ALL=C tr -cd '\040-\176')
-  printf '%s\n' "Error: unknown option '${bad}'. Usage: ${SELF} [--version]" >&2
+  printf '%s\n' "Error: unknown option '${bad}'. Usage: ${SELF} [--version | --help]" >&2
   exit 2
 fi
 

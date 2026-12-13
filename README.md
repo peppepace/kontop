@@ -73,6 +73,7 @@ Or just copy the single `kontop` file wherever you need it and run it.
 kontop                            # docker if available, otherwise podman
 CONTAINER_ENGINE=podman kontop    # force an engine
 kontop --version                  # print the version and check for a newer one
+kontop --help                     # show the options (-h works too)
 ```
 
 The version is also shown at the top of the help screen (`?`). `--version`
@@ -196,8 +197,8 @@ Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
 or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
 be allowed by whoever manages the policy.
 
-The environment variables, the keys, the columns, the groups and `--version` are
-the same as described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the
+The environment variables, the keys, the columns, the groups, `--version` and
+`--help` are the same as described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the
 `VAR=value` prefix). The differences from the bash version:
 
 - **Built-in viewer.** `L` (logs) and `i` (inspect) open a viewer inside
