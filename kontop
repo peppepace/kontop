@@ -108,6 +108,7 @@ declare -a PREV_FRAME=()           # lines of the last frame drawn (see draw)
 declare -i PREV_ROWS=0 PREV_COLS=0
 CUR_KEY=""                         # key of the selected row: the selection follows it
 REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
+ENGINE_LABEL=""                    # the engine name as shown: printable ASCII only
 declare -i TERM_UTF8=1
 declare -i NEED_REDRAW=0
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
@@ -969,7 +970,7 @@ draw() {
       mem)  sortlabel="MEM" ;;
     esac
     (( NSHOWN != NTOTAL )) && shown="${NSHOWN}/${NTOTAL}"
-    statusline=" ${ENGINE}   Containers: ${shown}   Sort: ${sortlabel} ${arrow}   Cores: ${CORES}"
+    statusline=" ${ENGINE_LABEL}   Containers: ${shown}   Sort: ${sortlabel} ${arrow}   Cores: ${CORES}"
     [[ -n "$FILTER" ]] && statusline+="   Filter: ${FILTER}"
     (( SHOW_ALL )) || statusline+="   [active only]"
     (( GROUP )) && statusline+="   [groups]"
@@ -1254,10 +1255,8 @@ engine_action() {
     set_msg "${what}: ok"
   else
     err=${err##*"$NL"}                       # last line of the error
-    # Engine text is reduced to printable ASCII before it reaches the status
-    # line, byte by byte and regardless of the locale (CWE-150).
-    err=$(printf '%s' "$err" | LC_ALL=C tr -cd '\040-\176')
-    set_msg "${what}: FAILED — ${err:-unknown error}"
+    printable "$err"
+    set_msg "${what}: FAILED — ${R_PRINTABLE:-unknown error}"
   fi
   refresh_now
 }
@@ -1382,7 +1381,8 @@ log_filter() {
   # bytes 0x01 and 0x7F when they go through an array.
   # exec: run in the background, the function is a subshell; without exec sed
   # would be its child, and killing the subshell would leave sed printing.
-  # Nothing may follow sed here, and the function must only run in the background.
+  # Nothing may follow sed here, and the function must run in a subshell of its
+  # own (in the background, or as a stage of a pipeline), never in the main shell.
   if (( TERM_UTF8 )); then
     exec env LC_ALL=C sed $SED_UNBUF \
       -e $'s/\001//g' \
@@ -1501,7 +1501,8 @@ action_inspect() {
     "$ENGINE" inspect "$SEL_ID" 2>&1 | less
     trap 'exit 130' INT
   else
-    "$ENGINE" inspect "$SEL_ID" 2>&1
+    # without less the engine output reaches the terminal: same filter as the logs
+    "$ENGINE" inspect "$SEL_ID" 2>&1 | log_filter
     printf '%s' "${DIM}Press any key to go back...${RESET}"
     read -rsn1 _
   fi
@@ -1588,7 +1589,9 @@ if [[ -z "$ENGINE" ]]; then
   done
   [[ -n "$ENGINE" ]] || { printf '%s\n' "Error: neither 'podman' nor 'docker' found in PATH." >&2; exit 1; }
 fi
-command -v "$ENGINE" >/dev/null 2>&1 || { printable "$ENGINE"; printf '%s\n' "Error: '${R_PRINTABLE}' not found in PATH." >&2; exit 1; }
+# CONTAINER_ENGINE is outside text: the name is filtered once for everything shown
+printable "$ENGINE"; ENGINE_LABEL=$R_PRINTABLE
+command -v "$ENGINE" >/dev/null 2>&1 || { printf '%s\n' "Error: '${ENGINE_LABEL}' not found in PATH." >&2; exit 1; }
 command -v tput >/dev/null 2>&1 || { printf '%s\n' "Error: 'tput' not found (ncurses package)." >&2; exit 1; }
 command -v awk  >/dev/null 2>&1 || { printf '%s\n' "Error: 'awk' not found." >&2; exit 1; }
 [[ -t 0 && -t 1 ]] || { printf '%s\n' "Error: an interactive terminal is required." >&2; exit 1; }
@@ -1607,9 +1610,8 @@ fi
 # The engine must answer BEFORE entering the interface: otherwise only an
 # empty list would show up, with no clue why.
 if ! engine_err=$("$ENGINE" ps -q 2>&1 >/dev/null); then
-  printable "${ENGINE} ps"; engine_name=$R_PRINTABLE
   printable "${engine_err##*"$NL"}"
-  printf '%s\n' "Error: '${engine_name}' is not responding: ${R_PRINTABLE}" >&2
+  printf '%s\n' "Error: '${ENGINE_LABEL} ps' is not responding: ${R_PRINTABLE}" >&2
   exit 1
 fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
