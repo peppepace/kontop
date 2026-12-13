@@ -891,14 +891,14 @@ draw_meter() {
   printf '%s' "${BOLD}${label}${RESET}${DIM}[${RESET}${color}${bar}${RESET}${sp} ${BOLD}${pctlabel}${RESET}${DIM}]${RESET}"
 }
 
-# Footer in R_FOOT, at most $1 columns wide. While the filter is being typed
-# it shows the input field.
+# Footer in R_FOOT, at most $1 - 1 columns wide (the last column stays free).
+# While the filter is being typed it shows the input field.
 footer() {
   local -i cols=$1 used=0 need i
   local k l
   R_FOOT=""
   if (( FILTER_EDIT )); then
-    need=$(( cols - 38 )); (( need < 1 )) && need=1
+    need=$(( cols - 39 )); (( need < 1 )) && need=1
     R_FOOT="${BOLD} Filter: ${RESET}${FILTER:0:need}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
     return
   fi

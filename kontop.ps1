@@ -771,11 +771,12 @@ function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$De
     return $sb.ToString()
 }
 
-# At most $Width columns wide. While the filter is typed it shows the input field.
+# At most $Width - 1 columns wide (the last column stays free). While the filter is typed it
+# shows the input field.
 function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
     $sb = New-Object System.Text.StringBuilder
     if ($FilterEdit) {
-        $need = [Math]::Max(1, $Width - 38)
+        $need = [Math]::Max(1, $Width - 39)
         if ($Filter.Length -gt $need) { $Filter = $Filter.Substring(0, $need) }
         [void]$sb.Append($script:Bold).Append(' Filter: ').Append($script:Reset).Append($Filter)
         [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
