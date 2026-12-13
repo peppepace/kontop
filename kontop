@@ -1249,7 +1249,8 @@ fit_confirm() {
     before=${line%%"'"*}; name=${line#*"'"}; after=${name#*"'"}; name=${name%%"'"*}
     keep=$(( ${#name} - (${#line} - max) - ${#ell} ))
     (( keep < 1 )) && keep=1
-    (( keep < ${#name} )) && line="${before}'${name:0:keep}${ell}'${after}"
+    # only when it saves room: with "..." a short name would get longer
+    (( keep + ${#ell} < ${#name} )) && line="${before}'${name:0:keep}${ell}'${after}"
   fi
   R_FIT=${line:0:max}
 }

@@ -1482,7 +1482,6 @@ function Get-ConfirmationAnswer([ConsoleKeyInfo]$Key) {
     return 'no'
 }
 
-# Red line on the last row.
 # The confirmation line " <prompt> [y/N] " in at most Width - 1 columns: the last column
 # stays free, so the line never wraps. When it does not fit, the quoted name is shortened,
 # since the counts and [y/N] are what the answer needs; on a very narrow window the end is cut.
@@ -1496,7 +1495,8 @@ function Format-Confirmation([string]$Prompt, [int]$Width) {
     if ($close -gt $open + 2) {
         $name = $line.Substring($open + 1, $close - $open - 1)
         $keep = [Math]::Max(1, $name.Length - ($line.Length - $max) - 1)
-        if ($keep -lt $name.Length) {
+        # only when it saves room: 'xy' -> 'x' plus the ellipsis is just as long
+        if ($keep + 1 -lt $name.Length) {
             $line = $line.Substring(0, $open + 1) + $name.Substring(0, $keep) + $script:Sym.Ellipsis + $line.Substring($close)
         }
     }
@@ -1504,6 +1504,7 @@ function Format-Confirmation([string]$Prompt, [int]$Width) {
     return $line
 }
 
+# Red line on the last row.
 function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
     Write-StatusLine (Format-Confirmation $Prompt $Width) ($script:BgRed + $script:FgWhite + $script:Bold) $Width $Height
     return Get-ConfirmationAnswer ([Console]::ReadKey($true))
