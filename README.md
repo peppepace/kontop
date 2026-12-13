@@ -73,6 +73,7 @@ Or just copy the single `kontop` file wherever you need it and run it.
 kontop                            # docker if available, otherwise podman
 CONTAINER_ENGINE=podman kontop    # force an engine
 kontop --version                  # print the version and check for a newer one
+kontop --help                     # show the options (-h works too)
 ```
 
 The version is also shown at the top of the help screen (`?`). `--version`
