@@ -110,6 +110,7 @@ CUR_KEY=""                         # key of the selected row: the selection foll
 REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
 ENGINE_LABEL=""                    # the engine name as shown: printable ASCII only
 declare -i TERM_UTF8=1
+ELL="…"                            # "..." on a terminal that is not UTF-8
 declare -i NEED_REDRAW=0
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
@@ -1236,15 +1237,26 @@ set_sort() {
   update_stats; draw
 }
 
+# status_line COLOUR TEXT — TEXT on the last row, in at most COLS - 1 characters:
+# the last column stays free, so the line never wraps and the screen does not
+# scroll. Every line written there outside the monitor goes through here.
+status_line() {
+  local rows text=$2
+  local -i max
+  rows=$(tput lines)
+  max=$(( $(tput cols) - 1 ))
+  (( max < 1 )) && max=1
+  printf '%s' "${ESC}[${rows};1H${1}${text:0:max}${RESET}${CLR_EOL}"
+}
+
 # fit_confirm TEXT COLS — the confirmation line " TEXT [y/N] " in R_FIT, at most
 # COLS - 1 characters: the last column stays free, so the line never wraps. When
 # it does not fit, the quoted name is shortened, since the counts and [y/N] are
 # what the answer needs; on a very narrow window the end is cut.
 fit_confirm() {
-  local line=" $1 [y/N] " before name after ell="…"
+  local line=" $1 [y/N] " before name after ell=$ELL
   local -i max=$(( $2 - 1 )) keep
   (( max < 1 )) && max=1
-  (( TERM_UTF8 )) || ell="..."
   if (( ${#line} > max )) && [[ "$line" == *"'"*"'"* ]]; then
     before=${line%%"'"*}; name=${line#*"'"}; after=${name#*"'"}; name=${name%%"'"*}
     keep=$(( ${#name} - (${#line} - max) - ${#ell} ))
@@ -1256,10 +1268,9 @@ fit_confirm() {
 }
 
 confirm() {
-  local msg=$1 rows ans
-  rows=$(tput lines)
+  local msg=$1 ans
   fit_confirm "$msg" "$(tput cols)"
-  printf '%s' "${ESC}[${rows};1H${BG_RED}${FG_WHITE}${BOLD}${R_FIT}${RESET}${CLR_EOL}"
+  status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
   read -rsn1 ans
   [[ "$ans" == [yY] ]]
 }
@@ -1269,9 +1280,8 @@ confirm() {
 # (permissions, container gone, ...) does not go unnoticed.
 #   $1 = description for the message, the rest = arguments for the engine
 engine_action() {
-  local what=$1 err rows; shift
-  rows=$(tput lines)
-  printf '%s' "${ESC}[${rows};1H${BG_CYAN}${FG_BLACK} ${what}: in progress… ${RESET}${CLR_EOL}"
+  local what=$1 err; shift
+  status_line "${BG_CYAN}${FG_BLACK}" " ${what}: in progress${ELL} "
   if err=$("$ENGINE" "$@" 2>&1 >/dev/null); then
     set_msg "${what}: ok"
   else
@@ -1627,10 +1637,10 @@ command -v awk  >/dev/null 2>&1 || { printf '%s\n' "Error: 'awk' not found." >&2
 command -v less >/dev/null 2>&1 && HAS_LESS=1
 command -v sed  >/dev/null 2>&1 || { printf '%s\n' "Error: 'sed' not found." >&2; exit 1; }
 command -v mkfifo >/dev/null 2>&1 || { printf '%s\n' "Error: 'mkfifo' not found." >&2; exit 1; }
-# Character set of the terminal, for the C1 rule of log_filter.
+# Character set of the terminal, for the C1 rule of log_filter and for ELL.
 case "$(locale charmap 2>/dev/null)" in
-  UTF-8|utf-8|UTF8|utf8) TERM_UTF8=1 ;;
-  *)                     TERM_UTF8=0 ;;
+  UTF-8|utf-8|UTF8|utf8) TERM_UTF8=1; ELL="…" ;;
+  *)                     TERM_UTF8=0; ELL="..." ;;
 esac
 if printf '' | sed -u -e '' >/dev/null 2>&1; then SED_UNBUF="-u"
 elif printf '' | sed -l -e '' >/dev/null 2>&1; then SED_UNBUF="-l"
