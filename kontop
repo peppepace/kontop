@@ -110,6 +110,7 @@ CUR_KEY=""                         # key of the selected row: the selection foll
 REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
 declare -i TERM_UTF8=1
 declare -i NEED_REDRAW=0
+declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
 declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
 declare -i last_update=0 now=0 FAST_UNTIL=0
@@ -322,8 +323,8 @@ apply_seq() {
     case "${seq%%"$ESC"*}" in
       '[A'*)                 move -1 ;;
       '[B'*)                 move 1 ;;
-      '[5'*)                 move -10 ;;                  # PgUp
-      '[6'*)                 move 10 ;;                   # PgDn
+      '[5'*)                 move "-$PAGE_ROWS" ;;        # PgUp
+      '[6'*)                 move "$PAGE_ROWS" ;;         # PgDn
       '[H'*|'OH'*|'[1~'|'[7~') move_to 0 ;;
       '[F'*|'OF'*|'[4~'|'[8~') move_to $(( COUNT - 1 )) ;;
     esac
@@ -908,6 +909,7 @@ draw() {
   (( cols < 40 )) && cols=40
   local visible=$(( rows - 5 ))
   (( visible < 1 )) && visible=1
+  PAGE_ROWS=$visible                  # PgUp and PgDn move by what is on screen
 
   # constraints on the selection and on the scroll window
   if (( COUNT > 0 )); then
