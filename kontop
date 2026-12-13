@@ -1236,10 +1236,29 @@ set_sort() {
   update_stats; draw
 }
 
+# fit_confirm TEXT COLS — the confirmation line " TEXT [y/N] " in R_FIT, at most
+# COLS - 1 characters: the last column stays free, so the line never wraps. When
+# it does not fit, the quoted name is shortened, since the counts and [y/N] are
+# what the answer needs; on a very narrow window the end is cut.
+fit_confirm() {
+  local line=" $1 [y/N] " before name after ell="…"
+  local -i max=$(( $2 - 1 )) keep
+  (( max < 1 )) && max=1
+  (( TERM_UTF8 )) || ell="..."
+  if (( ${#line} > max )) && [[ "$line" == *"'"*"'"* ]]; then
+    before=${line%%"'"*}; name=${line#*"'"}; after=${name#*"'"}; name=${name%%"'"*}
+    keep=$(( ${#name} - (${#line} - max) - ${#ell} ))
+    (( keep < 1 )) && keep=1
+    (( keep < ${#name} )) && line="${before}'${name:0:keep}${ell}'${after}"
+  fi
+  R_FIT=${line:0:max}
+}
+
 confirm() {
   local msg=$1 rows ans
   rows=$(tput lines)
-  printf '%s' "${ESC}[${rows};1H${BG_RED}${FG_WHITE}${BOLD} ${msg} [y/N] ${RESET}${CLR_EOL}"
+  fit_confirm "$msg" "$(tput cols)"
+  printf '%s' "${ESC}[${rows};1H${BG_RED}${FG_WHITE}${BOLD}${R_FIT}${RESET}${CLR_EOL}"
   read -rsn1 ans
   [[ "$ans" == [yY] ]]
 }
