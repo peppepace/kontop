@@ -993,6 +993,16 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     return $lines.ToArray()
 }
 
+# Draws the monitor: writes the lines that differ from Previous and returns the lines on screen.
+function Write-Monitor([hashtable]$S, [int]$Width, [int]$Height, [string[]]$Previous, [datetime]$Now) {
+    $lines = @(New-Frame $S $Width $Height $Now)
+    # the frame has a minimum height; more lines than the window would scroll it
+    if ($lines.Count -gt $Height) { $lines = @($lines[0..($Height - 1)]) }
+    $out = Get-FrameDiff $lines $Previous
+    if ($out) { [Console]::Out.Write($out) }
+    return , ([string[]]$lines)
+}
+
 # Only the lines that differ from the previous frame, each placed with an absolute sequence.
 function Get-FrameDiff([string[]]$Lines, [string[]]$Previous) {
     $sb = New-Object System.Text.StringBuilder
@@ -1513,10 +1523,29 @@ function Format-Confirmation([string]$Prompt, [int]$Width) {
     return $line
 }
 
-# Red line on the last row.
-function Read-Confirmation([string]$Prompt) {
-    Write-StatusLine (Format-Confirmation $Prompt (Get-WindowSize).Width) ($script:BgRed + $script:FgWhite + $script:Bold)
-    return Get-ConfirmationAnswer ([Console]::ReadKey($true))
+# A key if one comes within 100 ms, otherwise $null.
+function Read-KeyIfAvailable {
+    Wait-KeyOrTimeout 100
+    if ([Console]::KeyAvailable) { return [Console]::ReadKey($true) }
+    return $null
+}
+
+# Red line on the last row. While it waits for the key, a resized window gets the monitor
+# drawn again by Redraw and the line written again at the new size.
+function Read-Confirmation([string]$Prompt, [scriptblock]$Redraw) {
+    $colour = $script:BgRed + $script:FgWhite + $script:Bold
+    $size = Get-WindowSize
+    Write-StatusLine (Format-Confirmation $Prompt $size.Width) $colour
+    while ($true) {
+        $key = Read-KeyIfAvailable
+        if ($null -ne $key) { return Get-ConfirmationAnswer $key }
+        $now = Get-WindowSize
+        if ($now.Width -ne $size.Width -or $now.Height -ne $size.Height) {
+            $size = $now
+            & $Redraw
+            Write-StatusLine (Format-Confirmation $Prompt $size.Width) $colour
+        }
+    }
 }
 
 # ---------------- SHELL ----------------
@@ -2036,6 +2065,11 @@ function Start-Kontop {
         $lastW = -1
         $lastH = -1
         $redraw = $true
+        # during a confirmation: the monitor at the new size, with the data already on screen
+        $redrawMonitor = {
+            $size = Get-WindowSize
+            [void](Write-Monitor $S $size.Width $size.Height @() ([datetime]::Now))
+        }
         :main while ($true) {
             $now = [datetime]::Now
             # Version first: a snapshot read after it is at least that new
@@ -2070,12 +2104,7 @@ function Start-Kontop {
                 $redraw = $true
             }
             if ($redraw) {
-                $lines = @(New-Frame $S $w $h $now)
-                # the frame has a minimum height; more lines than the window would scroll it
-                if ($lines.Count -gt $h) { $lines = @($lines[0..($h - 1)]) }
-                $out = Get-FrameDiff $lines $prev
-                if ($out) { [Console]::Out.Write($out) }
-                $prev = $lines
+                $prev = Write-Monitor $S $w $h $prev $now
                 $redraw = $false
             }
 
@@ -2105,7 +2134,7 @@ function Start-Kontop {
                         }
                         $confirmed = $plan.Prompts.Count -gt 0
                         foreach ($q in $plan.Prompts) {
-                            $answer = Read-Confirmation $q
+                            $answer = Read-Confirmation $q $redrawMonitor
                             if ($answer -eq 'interrupt') { $code = 130; break main }
                             if ($answer -ne 'yes') { $confirmed = $false; break }
                         }
