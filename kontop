@@ -295,10 +295,39 @@ read_seq() {
   seq=""
   if (( FRAC )); then
     IFS= read -rsn2 -t 0.02 seq
-    case "$seq" in '[5'|'[6') IFS= read -rsn1 -t 0.02 _ ;; esac
+    # ESC[N~ and ESC[1;5A (with modifiers) go on after two characters: read up
+    # to the final letter or ~, so nothing is left behind to be read as a key
+    case "$seq" in
+      '[1'|'[4'|'[5'|'[6'|'[7'|'[8')
+        local c i
+        for (( i=0; i<6; i++ )); do
+          IFS= read -rsn1 -t 0.02 c || break
+          seq+=$c
+          [[ "$c" == [A-Za-z~] ]] && break
+        done ;;
+    esac
   else
     IFS= read -r seq
   fi
+}
+
+# Applies the navigation keys in 'seq': one or more queued sequences (key held
+# down), separated by ESC. Home and End have several forms: [H [F (xterm),
+# OH OF (application mode), [1~ [4~ (tmux, screen, Linux console), [7~ [8~
+# (rxvt). Whole sequences are compared, so [1;5A (Ctrl+arrow) is not Home.
+apply_seq() {
+  while :; do
+    case "${seq%%"$ESC"*}" in
+      '[A'*)                 move -1 ;;
+      '[B'*)                 move 1 ;;
+      '[5'*)                 move -10 ;;                  # PgUp
+      '[6'*)                 move 10 ;;                   # PgDn
+      '[H'*|'OH'*|'[1~'|'[7~') move_to 0 ;;
+      '[F'*|'OF'*|'[4~'|'[8~') move_to $(( COUNT - 1 )) ;;
+    esac
+    [[ "$seq" == *"$ESC"* ]] || break
+    seq=${seq#*"$ESC"}
+  done
 }
 
 # Status-line message. Control characters are removed as a last line of
@@ -1619,19 +1648,7 @@ while true; do
       fi
       continue
     fi
-    # one or more queued sequences (key held down), separated by ESC
-    while :; do
-      case "${seq%%"$ESC"*}" in
-        '[A'*)       move -1 ;;
-        '[B'*)       move 1 ;;
-        '[5'*)       move -10 ;;                  # PgUp
-        '[6'*)       move 10 ;;                   # PgDn
-        '[H'*|'OH'*) move_to 0 ;;
-        '[F'*|'OF'*) move_to $(( COUNT - 1 )) ;;
-      esac
-      [[ "$seq" == *"$ESC"* ]] || break
-      seq=${seq#*"$ESC"}
-    done
+    apply_seq
     draw
     continue
   fi
