@@ -1267,12 +1267,25 @@ fit_confirm() {
   R_FIT=${line:0:max}
 }
 
+# While it waits for the key, a resized window gets the monitor drawn again and
+# the prompt written again at the new size.
 confirm() {
-  local msg=$1 ans
-  fit_confirm "$msg" "$(tput cols)"
+  local msg=$1 ans rows cols
+  local -i rc
+  rows=$(tput lines); cols=$(tput cols)
+  fit_confirm "$msg" "$cols"
   status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
-  read -rsn1 ans
-  [[ "$ans" == [yY] ]]
+  while true; do
+    IFS= read -rsn1 -t "$TICK" ans; rc=$?
+    (( rc > 128 )) || break                  # a key, or end of input: not a timeout
+    if (( NEED_REDRAW )) || [[ "$(tput lines)" != "$rows" || "$(tput cols)" != "$cols" ]]; then
+      rows=$(tput lines); cols=$(tput cols)
+      invalidate; draw; NEED_REDRAW=0
+      fit_confirm "$msg" "$cols"
+      status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
+    fi
+  done
+  (( rc == 0 )) && [[ "$ans" == [yY] ]]
 }
 
 # ---------------- ACTIONS ----------------
