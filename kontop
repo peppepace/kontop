@@ -1475,8 +1475,8 @@ action_shell() {
 SELF=${0##*/}; SELF=${SELF%.sh}; SELF=${SELF//[^A-Za-z0-9_-]/}
 [[ -z "$SELF" ]] && SELF="kontop"
 
-# The only option is --version; it works without a terminal or an engine and
-# also tells whether a newer release exists on GitHub.
+# Options: --version (also checks GitHub for a newer release) and --help/-h;
+# both work without a terminal or an engine.
 if (( $# > 0 )); then
   if [[ $# -eq 1 && ( "$1" == --help || "$1" == -h ) ]]; then
     # the keys are in the help screen (?), not repeated here

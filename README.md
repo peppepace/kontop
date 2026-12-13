@@ -197,8 +197,8 @@ Group Policy sets the policy (`Get-ExecutionPolicy -List` shows `MachinePolicy`
 or `UserPolicy`), `-ExecutionPolicy Bypass` has no effect and the script must
 be allowed by whoever manages the policy.
 
-The environment variables, the keys, the columns, the groups and `--version` are
-the same as described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the
+The environment variables, the keys, the columns, the groups, `--version` and
+`--help` are the same as described above (`$env:CONTAINER_ENGINE = 'podman'` instead of the
 `VAR=value` prefix). The differences from the bash version:
 
 - **Built-in viewer.** `L` (logs) and `i` (inspect) open a viewer inside

@@ -1014,7 +1014,7 @@ function Resolve-SortSetting([string]$Value) {
 }
 
 # Name the script was launched with, without path or extension, reduced to safe characters.
-# 'run', 'version', or the error text for anything else on the command line.
+# 'run', 'version', 'help', or the error text for anything else on the command line.
 function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
     $list = @($Arguments)
     if ($list.Count -eq 0) { return 'run' }
