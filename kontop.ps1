@@ -862,6 +862,8 @@ function Get-ItemValue([object]$Item, [string]$Key) {
 function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [datetime]::Now) {
     $cols = [Math]::Max(40, $Width)
     $visible = [Math]::Max(1, $Height - 5)
+    # PgUp and PgDn move by what is on screen
+    $S.PageRows = $visible
     $view = $S.View
     $rows = @($view.Rows)
     $count = $rows.Count
@@ -1201,6 +1203,12 @@ function Wait-KeyOrTimeout([int]$Milliseconds) {
 }
 
 # Like bash move_to: clamped to the rows, and the selection key follows.
+# Rows of the list on screen, saved by New-Frame; 10 before the first frame.
+function Get-PageRows([hashtable]$S) {
+    if ([int]$S.PageRows -gt 0) { return [int]$S.PageRows }
+    return 10
+}
+
 function Set-Selection([hashtable]$S, [int]$Index) {
     $rows = @($S.View.Rows)
     if ($rows.Count -eq 0) {
@@ -1230,8 +1238,8 @@ function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
     switch ($Key.Key) {
         ([ConsoleKey]::UpArrow) { Set-Selection $S ($S.Selected - 1); return '' }
         ([ConsoleKey]::DownArrow) { Set-Selection $S ($S.Selected + 1); return '' }
-        ([ConsoleKey]::PageUp) { Set-Selection $S ($S.Selected - 10); return '' }
-        ([ConsoleKey]::PageDown) { Set-Selection $S ($S.Selected + 10); return '' }
+        ([ConsoleKey]::PageUp) { Set-Selection $S ($S.Selected - (Get-PageRows $S)); return '' }
+        ([ConsoleKey]::PageDown) { Set-Selection $S ($S.Selected + (Get-PageRows $S)); return '' }
         ([ConsoleKey]::Home) { Set-Selection $S 0; return '' }
         ([ConsoleKey]::End) { Set-Selection $S (@($S.View.Rows).Count - 1); return '' }
         ([ConsoleKey]::Escape) {
