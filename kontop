@@ -1424,6 +1424,16 @@ action_logs() {
   rm -f "$LOG_FIFO"; LOG_FIFO=""
 }
 
+# After less (logs, inspect) or the container shell. less, like any full-screen
+# program, leaves its alternate screen on exit and brings the terminal back to
+# the normal one: without smcup the monitor would be drawn there and stay behind
+# after kontop exits. If the terminal is still on the alternate screen, smcup at
+# most clears it; the monitor is redrawn in full anyway (NEED_REDRAW).
+back_to_monitor() {
+  (( ALT_SCREEN )) && tput smcup 2>/dev/null
+  term_raw
+}
+
 # Logs in less, to scroll and search the last LOG_TAIL lines: it does not
 # follow new messages and closes with q. less -R lets only colours through and
 # shows the other escape sequences in visible form.
@@ -1439,7 +1449,7 @@ action_logs_less() {
   trap ':' INT                    # Ctrl-C is for less: the script must not exit
   "$ENGINE" logs --tail "$LOG_TAIL" "$SEL_ID" 2>&1 < /dev/null | less -R +G
   trap 'exit 130' INT
-  term_raw
+  back_to_monitor
 }
 
 # Container inspect, in less if available. The output goes through a pipe and
@@ -1457,7 +1467,7 @@ action_inspect() {
     printf '%s' "${DIM}Press any key to go back...${RESET}"
     read -rsn1 _
   fi
-  term_raw; NEED_REDRAW=1
+  back_to_monitor; NEED_REDRAW=1
 }
 
 # Shell in the container: bash if present, otherwise sh. The choice is made
@@ -1478,7 +1488,7 @@ action_shell() {
   fi
   term_restore; printf '%s' "${CLR_ALL}${HOME_}"
   "$ENGINE" exec -it "$SEL_ID" sh -c 'if command -v bash >/dev/null 2>&1; then exec bash; else exec sh; fi'
-  term_raw; NEED_REDRAW=1
+  back_to_monitor; NEED_REDRAW=1
 }
 
 # ---------------- PREREQUISITES ----------------
