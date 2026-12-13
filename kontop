@@ -1268,7 +1268,9 @@ fit_confirm() {
 }
 
 # While it waits for the key, a resized window gets the monitor drawn again and
-# the prompt written again at the new size.
+# the prompt written again at the new size. The resize is seen by comparing the
+# size: NEED_REDRAW is already set by the actions before they ask, and it stays
+# set, since the prompt is on the last row and the main loop must redraw it.
 confirm() {
   local msg=$1 ans rows cols
   local -i rc
@@ -1278,13 +1280,14 @@ confirm() {
   while true; do
     IFS= read -rsn1 -t "$TICK" ans; rc=$?
     (( rc > 128 )) || break                  # a key, or end of input: not a timeout
-    if (( NEED_REDRAW )) || [[ "$(tput lines)" != "$rows" || "$(tput cols)" != "$cols" ]]; then
+    if [[ "$(tput lines)" != "$rows" || "$(tput cols)" != "$cols" ]]; then
       rows=$(tput lines); cols=$(tput cols)
-      invalidate; draw; NEED_REDRAW=0
+      invalidate; draw
       fit_confirm "$msg" "$cols"
       status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
     fi
   done
+  NEED_REDRAW=1
   (( rc == 0 )) && [[ "$ans" == [yY] ]]
 }
 
