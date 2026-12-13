@@ -426,6 +426,11 @@ parse_health() {
   esac
 }
 
+# printable TEXT — only printable ASCII in R_PRINTABLE. Used for every piece of
+# outside text (arguments, environment, engine messages) that an error prints:
+# nothing from outside may reach the terminal with control characters (CWE-150).
+printable() { R_PRINTABLE=$(printf '%s' "$1" | LC_ALL=C tr -cd '\040-\176'); }
+
 # fetch_url URL — prints the body. curl or wget are optional: 2 when neither
 # is installed, 1 when the request fails (no network, timeout, HTTP error).
 fetch_url() {
@@ -1552,9 +1557,8 @@ if (( $# > 0 )); then
     exit 0
   fi
   bad=$1; [[ "$1" == --version || "$1" == --help || "$1" == -h ]] && bad=$2
-  # printable ASCII only: the text goes to the terminal (CWE-150)
-  bad=$(printf '%s' "$bad" | LC_ALL=C tr -cd '\040-\176')
-  printf '%s\n' "Error: unknown option '${bad}'. Usage: ${SELF} [--version | --help]" >&2
+  printable "$bad"
+  printf '%s\n' "Error: unknown option '${R_PRINTABLE}'. Usage: ${SELF} [--version | --help]" >&2
   exit 2
 fi
 
@@ -1566,7 +1570,8 @@ case "$sort_env" in
   name) SORT="name" ;;
   cpu)  SORT="cpu" ;;
   mem)  SORT="mem" ;;
-  *) printf '%s\n' "Error: invalid KONTOP_SORT='${sort_env}' (allowed values: name, cpu, mem)." >&2; exit 1 ;;
+  *) printable "$sort_env"
+     printf '%s\n' "Error: invalid KONTOP_SORT='${R_PRINTABLE}' (allowed values: name, cpu, mem)." >&2; exit 1 ;;
 esac
 shopt -u nocasematch
 
@@ -1583,7 +1588,7 @@ if [[ -z "$ENGINE" ]]; then
   done
   [[ -n "$ENGINE" ]] || { printf '%s\n' "Error: neither 'podman' nor 'docker' found in PATH." >&2; exit 1; }
 fi
-command -v "$ENGINE" >/dev/null 2>&1 || { printf '%s\n' "Error: '${ENGINE}' not found in PATH." >&2; exit 1; }
+command -v "$ENGINE" >/dev/null 2>&1 || { printable "$ENGINE"; printf '%s\n' "Error: '${R_PRINTABLE}' not found in PATH." >&2; exit 1; }
 command -v tput >/dev/null 2>&1 || { printf '%s\n' "Error: 'tput' not found (ncurses package)." >&2; exit 1; }
 command -v awk  >/dev/null 2>&1 || { printf '%s\n' "Error: 'awk' not found." >&2; exit 1; }
 [[ -t 0 && -t 1 ]] || { printf '%s\n' "Error: an interactive terminal is required." >&2; exit 1; }
@@ -1602,7 +1607,9 @@ fi
 # The engine must answer BEFORE entering the interface: otherwise only an
 # empty list would show up, with no clue why.
 if ! engine_err=$("$ENGINE" ps -q 2>&1 >/dev/null); then
-  printf '%s\n' "Error: '${ENGINE} ps' is not responding: ${engine_err##*"$NL"}" >&2
+  printable "${ENGINE} ps"; engine_name=$R_PRINTABLE
+  printable "${engine_err##*"$NL"}"
+  printf '%s\n' "Error: '${engine_name}' is not responding: ${R_PRINTABLE}" >&2
   exit 1
 fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
