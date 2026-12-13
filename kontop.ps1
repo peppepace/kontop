@@ -1202,13 +1202,13 @@ function Wait-KeyOrTimeout([int]$Milliseconds) {
     while (-not [Console]::KeyAvailable -and $tick.ElapsedMilliseconds -lt $Milliseconds) { Start-Sleep -Milliseconds 10 }
 }
 
-# Like bash move_to: clamped to the rows, and the selection key follows.
 # Rows of the list on screen, saved by New-Frame; 10 before the first frame.
 function Get-PageRows([hashtable]$S) {
     if ([int]$S.PageRows -gt 0) { return [int]$S.PageRows }
     return 10
 }
 
+# Like bash move_to: clamped to the rows, and the selection key follows.
 function Set-Selection([hashtable]$S, [int]$Index) {
     $rows = @($S.View.Rows)
     if ($rows.Count -eq 0) {
