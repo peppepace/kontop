@@ -1379,6 +1379,12 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
             if ($ids.Count -eq 0) { return $plan }
             $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) stack '$project'"
             if ($verb -eq 'stop') { $what += " ($($ids.Count) active containers)?" }
+            elseif ($verb -eq 'restart') {
+                # restart includes the stopped containers, like docker compose restart: say how many
+                $stopped = @(Get-GroupIds $Snapshot $project 'inactive').Count
+                if ($stopped -gt 0) { $what += " ($($ids.Count) containers, $stopped stopped)?" }
+                else { $what += " ($($ids.Count) containers)?" }
+            }
             else { $what += " ($($ids.Count) containers)?" }
             $plan.Prompts = [string[]]@($what)
             $plan.Description = "$verb stack $project"
