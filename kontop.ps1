@@ -9,7 +9,7 @@
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
 # Same version as the bash script: keep the two in step.
-$script:KontopVersion = '1.3.0'
+$script:KontopVersion = '1.3.1'
 
 $script:Sym = @{
     Up       = [string][char]0x25B2
@@ -1955,15 +1955,18 @@ function Start-Kontop {
         $enginePath = Resolve-EnginePath $engine
     }
     catch {
-        [Console]::Error.WriteLine($_.Exception.Message)
+        # KONTOP_SORT and CONTAINER_ENGINE are outside text: nothing reaches the console unfiltered
+        [Console]::Error.WriteLine((ConvertTo-PrintableAscii $_.Exception.Message))
         return 1
     }
+    # the engine name is shown (status line, errors): filtered once, here
+    $engineLabel = ConvertTo-PrintableAscii $engine
     if ([Console]::IsOutputRedirected -or [Console]::IsInputRedirected) {
         [Console]::Error.WriteLine('Error: an interactive terminal is required.')
         return 1
     }
     $invoker = { param([string[]]$Arguments) Invoke-Engine $enginePath $Arguments }
-    $notReady = Test-EngineReady $engine $invoker
+    $notReady = Test-EngineReady $engineLabel $invoker
     if ($notReady) {
         [Console]::Error.WriteLine($notReady)
         return 1
@@ -1971,7 +1974,7 @@ function Start-Kontop {
     $engineInfo = Get-EngineInfo $invoker
 
     $S = @{
-        Engine = $engine; Self = (Get-SelfName $PSCommandPath); Cores = $engineInfo.Cores; MemTotal = $engineInfo.MemTotal
+        Engine = $engineLabel; Self = (Get-SelfName $PSCommandPath); Cores = $engineInfo.Cores; MemTotal = $engineInfo.MemTotal
         View = $null; Selected = 0; Offset = 0; CurKey = ''
         Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
         ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
@@ -1982,7 +1985,7 @@ function Start-Kontop {
     $refresher = $null
     try {
         $saved = Enter-Tui
-        $refresher = Start-Refresher $engine $enginePath
+        $refresher = Start-Refresher $engineLabel $enginePath
         $shared = $refresher.Shared
         # at most ~1 s, so the list is already filled at the first draw
         $wait = [Diagnostics.Stopwatch]::StartNew()
