@@ -1758,7 +1758,8 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
     elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
     elseif ($V.Search -and $V.Match -ge 0) { $status += "  /$($V.Search): match at line $($V.Match + 1)" }
     elseif ($V.Search) { $status += "  /$($V.Search)" }
-    $rows.Add($script:Esc + '[7m' + (Format-Fit $status $Width 'l') + $script:Reset)
+    # the last column stays free, as on every line written on the last row; ClrEol clears it
+    $rows.Add($script:Esc + '[7m' + (Format-Fit $status ([Math]::Max(1, $Width - 1)) 'l') + $script:Reset + $script:ClrEol)
     return $rows.ToArray()
 }
 
