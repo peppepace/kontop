@@ -1473,8 +1473,14 @@ function Get-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Heigh
     return $script:Esc + "[$Height;1H" + $Colour + $Text + $script:Reset + $script:ClrEol
 }
 
-function Write-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
-    [Console]::Out.Write((Get-StatusLine $Text $Colour $Width $Height))
+# The window as it is now: a line written after waiting for a key uses the size of that moment.
+function Get-WindowSize {
+    return @{ Width = [Console]::WindowWidth; Height = [Math]::Max(1, [Console]::WindowHeight) }
+}
+
+function Write-StatusLine([string]$Text, [string]$Colour) {
+    $size = Get-WindowSize
+    [Console]::Out.Write((Get-StatusLine $Text $Colour $size.Width $size.Height))
 }
 
 # Only y / Y confirms; Ctrl+C quits the monitor like in bash (trap 'exit 130' INT).
@@ -1508,8 +1514,8 @@ function Format-Confirmation([string]$Prompt, [int]$Width) {
 }
 
 # Red line on the last row.
-function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
-    Write-StatusLine (Format-Confirmation $Prompt $Width) ($script:BgRed + $script:FgWhite + $script:Bold) $Width $Height
+function Read-Confirmation([string]$Prompt) {
+    Write-StatusLine (Format-Confirmation $Prompt (Get-WindowSize).Width) ($script:BgRed + $script:FgWhite + $script:Bold)
     return Get-ConfirmationAnswer ([Console]::ReadKey($true))
 }
 
@@ -1767,8 +1773,9 @@ function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
     $dirty = $true
     $first = $true
     while ($true) {
-        $w = [Console]::WindowWidth
-        $h = [Math]::Max(1, [Console]::WindowHeight)
+        $size = Get-WindowSize
+        $w = $size.Width
+        $h = $size.Height
         $body = [Math]::Max(0, $h - 1)
         if ($first) {
             if ($StartAtEnd) { $V.Top = [Math]::Max(0, $text.Count - $body) }
@@ -2040,8 +2047,9 @@ function Start-Kontop {
                 $redraw = $true
             }
             $lastError = $err
-            $w = [Console]::WindowWidth
-            $h = [Math]::Max(1, [Console]::WindowHeight)
+            $size = Get-WindowSize
+            $w = $size.Width
+            $h = $size.Height
             if ($w -ne $lastW -or $h -ne $lastH) {
                 # after a resize everything is rewritten
                 $prev = @()
@@ -2096,12 +2104,12 @@ function Start-Kontop {
                         }
                         $confirmed = $plan.Prompts.Count -gt 0
                         foreach ($q in $plan.Prompts) {
-                            $answer = Read-Confirmation $q $w $h
+                            $answer = Read-Confirmation $q
                             if ($answer -eq 'interrupt') { $code = 130; break main }
                             if ($answer -ne 'yes') { $confirmed = $false; break }
                         }
                         if ($confirmed) {
-                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack)
                             $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments $invoker
                             $S.MsgTime = [datetime]::Now
                             # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
@@ -2122,7 +2130,7 @@ function Start-Kontop {
                             break
                         }
                         $item = $rows[$S.Selected].Item
-                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack)
                         $source = Get-ViewerSource $kind ([string]$item.Id) $invoker
                         if ($source.Message) {
                             $S.Msg = $source.Message
