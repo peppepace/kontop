@@ -1424,17 +1424,19 @@ action_logs() {
   rm -f "$LOG_FIFO"; LOG_FIFO=""
 }
 
-# Logs in less, to scroll and search the last LOG_TAIL lines: it does not
-# follow new messages and closes with q. less -R lets only colours through and
-# shows the other escape sequences in visible form.
-# After less or the container shell. less leaves its own alternate screen on
-# exit, which brings the terminal back to the normal screen: without smcup the
-# monitor would be drawn there and stay behind after kontop exits.
+# After less (logs, inspect) or the container shell. less, like any full-screen
+# program, leaves its alternate screen on exit and brings the terminal back to
+# the normal one: without smcup the monitor would be drawn there and stay behind
+# after kontop exits. If the terminal is still on the alternate screen, smcup at
+# most clears it; the monitor is redrawn in full anyway (NEED_REDRAW).
 back_to_monitor() {
   (( ALT_SCREEN )) && tput smcup 2>/dev/null
   term_raw
 }
 
+# Logs in less, to scroll and search the last LOG_TAIL lines: it does not
+# follow new messages and closes with q. less -R lets only colours through and
+# shows the other escape sequences in visible form.
 action_logs_less() {
   sel_container log || return
   NEED_REDRAW=1
