@@ -295,10 +295,11 @@ read_seq() {
   seq=""
   if (( FRAC )); then
     IFS= read -rsn2 -t 0.02 seq
-    # ESC[N~ and ESC[1;5A (with modifiers) go on after two characters: read up
-    # to the final letter or ~, so nothing is left behind to be read as a key
+    # ESC[ followed by a digit goes on after two characters (ESC[1~, ESC[24~,
+    # ESC[1;5A with modifiers): read up to the final letter or ~, so nothing is
+    # left behind to be read as a key or typed into the filter
     case "$seq" in
-      '[1'|'[4'|'[5'|'[6'|'[7'|'[8')
+      '['[0-9])
         local c i
         for (( i=0; i<6; i++ )); do
           IFS= read -rsn1 -t 0.02 c || break
@@ -314,7 +315,8 @@ read_seq() {
 # Applies the navigation keys in 'seq': one or more queued sequences (key held
 # down), separated by ESC. Home and End have several forms: [H [F (xterm),
 # OH OF (application mode), [1~ [4~ (tmux, screen, Linux console), [7~ [8~
-# (rxvt). Whole sequences are compared, so [1;5A (Ctrl+arrow) is not Home.
+# (rxvt). The [N~ forms of Home and End are compared whole, so [1;5A
+# (Ctrl+arrow) is not Home; the others are prefixes, so Ctrl+PgUp still pages.
 apply_seq() {
   while :; do
     case "${seq%%"$ESC"*}" in
