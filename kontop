@@ -112,6 +112,7 @@ ENGINE_LABEL=""                    # the engine name as shown: printable ASCII o
 declare -i TERM_UTF8=1
 ELL="…"                            # "..." on a terminal that is not UTF-8
 declare -i NEED_REDRAW=0
+declare -i RESIZED=0               # set by WINCH: a confirmation draws the monitor again
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
 declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
@@ -1268,22 +1269,27 @@ fit_confirm() {
 }
 
 # While it waits for the key, a resized window gets the monitor drawn again and
-# the prompt written again at the new size. The resize is seen by comparing the
-# size: NEED_REDRAW is already set by the actions before they ask, and it stays
-# set, since the prompt is on the last row and the main loop must redraw it.
+# the prompt written again at the new size. The resize is seen from RESIZED, set
+# by WINCH: no process is started while waiting. NEED_REDRAW is already set by
+# the actions before they ask, and it stays set, since the prompt is on the last
+# row and the main loop must redraw it.
 confirm() {
-  local msg=$1 ans rows cols
+  local msg=$1 ans
   local -i rc
-  rows=$(tput lines); cols=$(tput cols)
-  fit_confirm "$msg" "$cols"
+  RESIZED=0
+  fit_confirm "$msg" "$(tput cols)"
   status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
   while true; do
     IFS= read -rsn1 -t "$TICK" ans; rc=$?
-    (( rc > 128 )) || break                  # a key, or end of input: not a timeout
-    if [[ "$(tput lines)" != "$rows" || "$(tput cols)" != "$cols" ]]; then
-      rows=$(tput lines); cols=$(tput cols)
+    (( rc == 0 )) && break
+    # A timeout exits with more than 128 on bash 4+, with 1 on bash 3, where it
+    # looks like the end of input; on a terminal in raw mode that comes only when
+    # the terminal is closed, and SIGHUP ends kontop anyway.
+    (( rc > 128 || ! FRAC )) || break
+    if (( RESIZED )); then
+      RESIZED=0
       invalidate; draw
-      fit_confirm "$msg" "$cols"
+      fit_confirm "$msg" "$(tput cols)"
       status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
     fi
   done
@@ -1676,7 +1682,7 @@ detect_engine_info
 trap full_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'NEED_REDRAW=1' WINCH
+trap 'NEED_REDRAW=1; RESIZED=1' WINCH
 
 tput smcup 2>/dev/null && ALT_SCREEN=1
 term_save
