@@ -57,12 +57,13 @@ function ConvertTo-Bytes([string]$Text) {
     return [Math]::Round($n * $mult)
 }
 
-# htop style: K and M truncated (never "1024M"), G with one decimal.
+# htop style: K and M truncated (never "1024M"), G and T with one decimal.
 function Format-Bytes([double]$Bytes) {
     $inv = [Globalization.CultureInfo]::InvariantCulture
     if ($Bytes -lt 1048576) { return ([Math]::Floor($Bytes / 1024)).ToString($inv) + 'K' }
     if ($Bytes -lt 1073741824) { return ([Math]::Floor($Bytes / 1048576)).ToString($inv) + 'M' }
-    return ($Bytes / 1073741824).ToString('0.0', $inv) + 'G'
+    if ($Bytes -lt 1099511627776) { return ($Bytes / 1073741824).ToString('0.0', $inv) + 'G' }
+    return ($Bytes / 1099511627776).ToString('0.0', $inv) + 'T'
 }
 
 # "190MiB / 15.53GiB" -> "190M / 15.5G"; any other text is returned unchanged.
@@ -1018,9 +1019,24 @@ function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
     $list = @($Arguments)
     if ($list.Count -eq 0) { return 'run' }
     if ($list.Count -eq 1 -and $list[0] -ceq '--version') { return 'version' }
+    if ($list.Count -eq 1 -and ($list[0] -ceq '--help' -or $list[0] -ceq '-h')) { return 'help' }
     $bad = $list[0]
-    if ($list[0] -ceq '--version') { $bad = $list[1] }
-    return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version]"
+    if ($list[0] -ceq '--version' -or $list[0] -ceq '--help' -or $list[0] -ceq '-h') { $bad = $list[1] }
+    return "Error: unknown option '$(ConvertTo-PrintableAscii ([string]$bad))'. Usage: $Self [--version | --help]"
+}
+
+# Lines printed by --help. The keys are in the help screen (?), not repeated here.
+function Get-CommandLineHelp([string]$Self) {
+    return @(
+        "$Self $($script:KontopVersion) - interactive container monitor for docker and podman",
+        '',
+        "Usage: $Self [--version | --help]",
+        '  --version   print the version and check for a newer release',
+        '  --help, -h  show this help',
+        '',
+        'Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem',
+        "Inside $Self press ? to see the keys."
+    )
 }
 
 $script:ReleasesApi = 'https://api.github.com/repos/peppepace/kontop/releases/latest'
@@ -2128,6 +2144,10 @@ if ($MyInvocation.InvocationName -ne '.') {
         [Console]::Out.WriteLine("$self $($script:KontopVersion)")
         # on stderr: a script reading the version still gets only the version
         [Console]::Error.WriteLine((Get-UpdateMessage $script:KontopVersion (Get-LatestReleaseTag)))
+        exit 0
+    }
+    if ($action -eq 'help') {
+        foreach ($line in (Get-CommandLineHelp $self)) { [Console]::Out.WriteLine($line) }
         exit 0
     }
     if ($action -ne 'run') {
