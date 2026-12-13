@@ -1293,9 +1293,17 @@ action_restart() {
   NEED_REDRAW=1
   if [[ -n "$SEL_GROUP" ]]; then
     [[ "$SEL_GROUP" == "-" ]] && { set_msg "restart: these containers do not belong to a compose project"; return; }
+    # restart includes the stopped containers, like docker compose restart:
+    # the confirmation says how many
+    local -i stopped
+    local detail
+    group_ids "$SEL_GROUP" inactive
+    stopped=${#GIDS[@]}
     group_ids "$SEL_GROUP" all
     (( ${#GIDS[@]} == 0 )) && return
-    if confirm "Restart stack '${SEL_GROUP}' (${#GIDS[@]} containers)?"; then
+    detail="${#GIDS[@]} containers"
+    (( stopped > 0 )) && detail+=", ${stopped} stopped"
+    if confirm "Restart stack '${SEL_GROUP}' (${detail})?"; then
       engine_action "restart stack ${SEL_GROUP}" restart "${GIDS[@]}"
     fi
     return
