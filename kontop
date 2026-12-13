@@ -130,7 +130,7 @@ RESET="${ESC}[0m";  BOLD="${ESC}[1m";  DIM="${ESC}[2m"
 FG_BLACK="${ESC}[30m"; FG_RED="${ESC}[31m"; FG_GREEN="${ESC}[32m"
 FG_YELLOW="${ESC}[33m"; FG_WHITE="${ESC}[97m"
 BG_GREEN="${ESC}[42m"; BG_CYAN="${ESC}[46m"; BG_RED="${ESC}[41m"
-HOME_="${ESC}[H"; CLR_EOL="${ESC}[K"; CLR_EOS="${ESC}[J"; CLR_ALL="${ESC}[2J"
+HOME_="${ESC}[H"; CLR_EOL="${ESC}[K"; CLR_ALL="${ESC}[2J"
 # Around every screen update: autowrap off (a line that is too long is clipped
 # instead of scrolling the screen) and "synchronized output" (mode 2026: the
 # terminal shows the update all at once; terminals that do not know it ignore
@@ -702,8 +702,9 @@ start_refresher() {
   SNAP="${WORKDIR}/snapshot"
   {
     # SIGUSR1 (sent by refresh_now after an action) asks for an immediate
-    # snapshot: it interrupts the wait and writes the updated list right away
-    # with the previous metrics, without waiting for the 'stats' sampling.
+    # snapshot: it interrupts the one-second wait and writes the updated list
+    # right away with the previous metrics. While a 'stats' call is running,
+    # bash runs the trap only when that call has finished.
     # It starts with force=1: the list shows up at once, the metrics shortly after.
     force=1
     trap 'force=1' USR1
