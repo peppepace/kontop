@@ -313,7 +313,11 @@ term_restore() { stty sane 2>/dev/null; tput cnorm 2>/dev/null; }
 full_cleanup() {
   term_restore
   [[ -n "$LOG_PID" ]] && kill "$LOG_PID" 2>/dev/null
-  [[ -n "$LOG_FILTER_PID" ]] && kill "$LOG_FILTER_PID" 2>/dev/null
+  if [[ -n "$LOG_FILTER_PID" ]]; then
+    # wait: the filter must be gone before the normal screen comes back
+    kill "$LOG_FILTER_PID" 2>/dev/null
+    wait "$LOG_FILTER_PID" 2>/dev/null
+  fi
   if [[ -n "$REFRESH_PID" ]]; then
     # wait: the refresher must be gone before its files are removed
     kill "$REFRESH_PID" 2>/dev/null
@@ -1333,8 +1337,11 @@ SED_UNBUF=""
 log_filter() {
   # The rules are passed as literal arguments on purpose: bash 3.2 mangles the
   # bytes 0x01 and 0x7F when they go through an array.
+  # exec: run in the background, the function is a subshell; without exec sed
+  # would be its child, and killing the subshell would leave sed printing.
+  # Nothing may follow sed here, and the function must only run in the background.
   if (( TERM_UTF8 )); then
-    LC_ALL=C sed $SED_UNBUF \
+    exec env LC_ALL=C sed $SED_UNBUF \
       -e $'s/\001//g' \
       -e $'s/\033\\(\\[[0-9;]*m\\)/\001\\1/g' \
       -e $'s/[\002-\010\013-\037\177]//g' \
@@ -1346,7 +1353,7 @@ log_filter() {
       -e $'s/\\([\001-\177]\\)[\200-\277]\\{1,\\}/\\1?/g' \
       -e $'s/\001/\033/g'
   else
-    LC_ALL=C sed $SED_UNBUF \
+    exec env LC_ALL=C sed $SED_UNBUF \
       -e $'s/\001//g' \
       -e $'s/\033\\(\\[[0-9;]*m\\)/\001\\1/g' \
       -e $'s/[\002-\010\013-\037\177]//g' \
