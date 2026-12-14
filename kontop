@@ -892,15 +892,18 @@ draw_meter() {
   printf '%s' "${BOLD}${label}${RESET}${DIM}[${RESET}${color}${bar}${RESET}${sp} ${BOLD}${pctlabel}${RESET}${DIM}]${RESET}"
 }
 
-# Footer in R_FOOT, at most $1 - 1 columns wide (the last column stays free).
-# While the filter is being typed it shows the input field.
+# Footer in R_FOOT, at most $1 - 1 columns wide (the last column stays free),
+# and its visible columns in R_FOOT_VIS. While the filter is being typed it
+# shows the input field.
 footer() {
   local -i cols=$1 used=0 need i
-  local k l
+  local k l shown
   R_FOOT=""
   if (( FILTER_EDIT )); then
     need=$(( cols - 39 )); (( need < 1 )) && need=1
-    R_FOOT="${BOLD} Filter: ${RESET}${FILTER:0:need}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
+    shown=${FILTER:0:need}
+    R_FOOT="${BOLD} Filter: ${RESET}${shown}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
+    R_FOOT_VIS=$(( 38 + ${#shown} ))
     return
   fi
   for (( i=0; i<${#FOOT_ITEMS[@]}; i+=2 )); do
@@ -910,11 +913,13 @@ footer() {
     R_FOOT+="${BOLD}${FG_WHITE}${k}${RESET}${BG_CYAN}${FG_BLACK} ${l} ${RESET} "
     used+=need
   done
+  R_FOOT_VIS=$used
 }
 
 draw() {
-  local rows cols
+  local rows cols width eol
   rows=$(tput lines); cols=$(tput cols)
+  width=$cols                         # the window; the frame is at least 40 columns
   (( cols < 40 )) && cols=40
   local visible=$(( rows - 5 ))
   (( visible < 1 )) && visible=1
@@ -933,8 +938,9 @@ draw() {
 
   # The screen is composed in L, one entry per line; at the end only the lines
   # that differ from those already on screen (PREV_FRAME) are written.
-  # Full-width lines carry no CLR_EOL: past the last column it would erase the
-  # last character.
+  # Lines that reach the window carry no CLR_EOL: past the last column it would
+  # erase the last character. The frame is at least 40 columns wide, the window
+  # (width) may be narrower: the check uses the window.
   local -a L=()
 
   # --- CPU / MEM meters ---
@@ -964,7 +970,9 @@ draw() {
 
   # --- status line (or outcome of the last action, for MSG_TTL seconds) ---
   if [[ -n "$MSG" ]] && (( now - MSG_TS < MSG_TTL )); then
-    L+=("${FG_YELLOW}${BOLD} ${MSG:0:cols-2}${RESET}${CLR_EOL}")
+    local msgline=" ${MSG:0:cols-2}"
+    eol=""; (( ${#msgline} < width )) && eol=$CLR_EOL
+    L+=("${FG_YELLOW}${BOLD}${msgline}${RESET}${eol}")
   else
     MSG=""
     local sortlabel="NAME" statusline shown=$NSHOWN
@@ -977,7 +985,9 @@ draw() {
     [[ -n "$FILTER" ]] && statusline+="   Filter: ${FILTER}"
     (( SHOW_ALL )) || statusline+="   [active only]"
     (( GROUP )) && statusline+="   [groups]"
-    L+=("${DIM}${statusline:0:cols-1}${RESET}${CLR_EOL}")
+    statusline=${statusline:0:cols-1}
+    eol=""; (( ${#statusline} < width )) && eol=$CLR_EOL
+    L+=("${DIM}${statusline}${RESET}${eol}")
   fi
 
   # --- column selection based on the width ---
@@ -1103,13 +1113,15 @@ draw() {
       fit selstr "$cols" l "$selstr"
       L+=("${BG_CYAN}${FG_BLACK}${selstr}${RESET}")
     else
-      L+=("${rowstr}${CLR_EOL}")
+      eol=""; (( vis < width )) && eol=$CLR_EOL
+      L+=("${rowstr}${eol}")
     fi
   done
 
   # --- footer ---
   footer "$cols"
-  L+=("${R_FOOT}${CLR_EOL}")
+  eol=""; (( R_FOOT_VIS < width )) && eol=$CLR_EOL
+  L+=("${R_FOOT}${eol}")
 
   # --- write only the lines that changed ---
   # Redrawing the whole screen at every iteration causes flicker: each line is
