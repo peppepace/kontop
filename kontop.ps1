@@ -859,16 +859,17 @@ function Get-ItemValue([object]$Item, [string]$Key) {
     return ''
 }
 
-# Line followed by clear-to-EOL only when its Visible columns are fewer than the window Width:
-# with autowrap off, after a character in the last column the clear would erase it.
+# Line followed by clear-to-EOL unless its Visible columns are exactly the window Width. With
+# autowrap off, after a character in the last column the clear would erase it; the characters
+# of a wider line all land on the last column, and the clear empties it.
 function Add-ClearToEnd([string]$Line, [int]$Visible, [int]$Width) {
-    if ($Visible -lt $Width) { return $Line + $script:ClrEol }
+    if ($Visible -ne $Width) { return $Line + $script:ClrEol }
     return $Line
 }
 
-# One string per screen row. Lines that reach the window carry no clear-to-EOL (Add-ClearToEnd):
-# the frame is at least 40 columns wide, the window may be narrower. Updates $S.Offset to keep
-# the selection in the window.
+# One string per screen row. Lines exactly as wide as the window carry no clear-to-EOL
+# (Add-ClearToEnd): the frame is at least 40 columns wide, the window may be narrower. Updates
+# $S.Offset to keep the selection in the window.
 function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [datetime]::Now) {
     $cols = [Math]::Max(40, $Width)
     $visible = [Math]::Max(1, $Height - 5)
