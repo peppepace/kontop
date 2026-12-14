@@ -938,11 +938,13 @@ draw() {
 
   # The screen is composed in L, one entry per line; at the end only the lines
   # that differ from those already on screen (PREV_FRAME) are written.
-  # Lines exactly as wide as the window carry no CLR_EOL: after a character in
-  # the last column it would erase it. Wider lines get it: their characters all
-  # land on the last column (autowrap is off), and CLR_EOL empties it. The frame
-  # is at least 40 columns wide, the window (width) may be narrower: the check
-  # uses the window.
+  # Message, status line, rows of containers not selected and footer: CLR_EOL
+  # unless the line is exactly as wide as the window, where after a character in
+  # the last column it would erase it. On a wider line the characters all land
+  # on the last column (autowrap is off), and CLR_EOL empties it. The frame is at
+  # least 40 columns wide, the window (width) may be narrower: the check uses the
+  # window. Meters, header, group rows and the selected row carry no CLR_EOL:
+  # they are padded to the frame width.
   local -a L=()
 
   # --- CPU / MEM meters ---
