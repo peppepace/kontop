@@ -731,6 +731,7 @@ $script:BgGreen = $script:Esc + '[42m'
 $script:BgCyan = $script:Esc + '[46m'
 $script:BgRed = $script:Esc + '[41m'
 $script:ClrEol = $script:Esc + '[K'
+$script:ClrLine = $script:Esc + '[2K'
 # Autowrap off (a too-long line is clipped) and synchronized output (mode 2026).
 $script:FrameBegin = $script:Esc + '[?2026h' + $script:Esc + '[?7l'
 $script:FrameEnd = $script:Esc + '[?7h' + $script:Esc + '[?2026l'
@@ -1779,7 +1780,9 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
             $reverse = $script:Esc + '[7m'
             $text = $reverse + $script:ColourRegex.Replace($text, '$&' + $reverse) + $script:Reset
         }
-        $rows.Add($text + $script:ClrEol)
+        # cleared before the text: with autowrap off, a clear after a character in the
+        # last column would erase that character
+        $rows.Add($script:ClrLine + $text)
     }
     if ($Height -lt 1) { return $rows.ToArray() }
     # like less: the last line on screen
