@@ -112,7 +112,7 @@ ENGINE_LABEL=""                    # the engine name as shown: printable ASCII o
 declare -i TERM_UTF8=1
 ELL="…"                            # "..." on a terminal that is not UTF-8
 declare -i NEED_REDRAW=0
-declare -i RESIZED=0               # set by WINCH: a confirmation draws the monitor again
+declare -i RESIZED=0               # set by WINCH, cleared by whoever draws the monitor
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
 declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
@@ -1270,13 +1270,14 @@ fit_confirm() {
 
 # While it waits for the key, a resized window gets the monitor drawn again and
 # the prompt written again at the new size. The resize is seen from RESIZED, set
-# by WINCH: no process is started while waiting. NEED_REDRAW is already set by
-# the actions before they ask, and it stays set, since the prompt is on the last
-# row and the main loop must redraw it.
+# by WINCH and cleared by whoever draws the monitor: a resize that came just
+# before the key of the action, not drawn yet, is drawn here at the first tick.
+# No process is started while waiting. NEED_REDRAW is already set by the actions
+# before they ask, and it stays set, since the prompt is on the last row and the
+# main loop must redraw it.
 confirm() {
   local msg=$1 ans
   local -i rc
-  RESIZED=0
   fit_confirm "$msg" "$(tput cols)"
   status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
   while true; do
@@ -1284,7 +1285,8 @@ confirm() {
     (( rc == 0 )) && break
     # A timeout exits with more than 128 on bash 4+, with 1 on bash 3, where it
     # looks like the end of input; on a terminal in raw mode that comes only when
-    # the terminal is closed, and SIGHUP ends kontop anyway.
+    # the terminal is closed, and SIGHUP ends kontop then (unless whoever started
+    # kontop ignores SIGHUP: then this wait spins, as the main loop does).
     (( rc > 128 || ! FRAC )) || break
     if (( RESIZED )); then
       RESIZED=0
@@ -1703,6 +1705,7 @@ while true; do
   if (( now - last_update >= 1 || NEED_REDRAW || now <= FAST_UNTIL )); then
     (( NEED_REDRAW )) && invalidate
     update_stats
+    RESIZED=0                     # before draw: a WINCH during the draw stays pending
     draw
     last_update=$now
     NEED_REDRAW=0
