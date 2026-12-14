@@ -771,11 +771,12 @@ function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$De
     return $sb.ToString()
 }
 
-# At most $Width columns wide. While the filter is typed it shows the input field.
+# At most $Width - 1 columns wide (the last column stays free). While the filter is typed it
+# shows the input field.
 function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
     $sb = New-Object System.Text.StringBuilder
     if ($FilterEdit) {
-        $need = [Math]::Max(1, $Width - 38)
+        $need = [Math]::Max(1, $Width - 39)
         if ($Filter.Length -gt $need) { $Filter = $Filter.Substring(0, $need) }
         [void]$sb.Append($script:Bold).Append(' Filter: ').Append($script:Reset).Append($Filter)
         [void]$sb.Append($script:BgCyan).Append(' ').Append($script:Reset)
@@ -990,6 +991,16 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
 
     $lines.Add((Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)) + $script:ClrEol)
     return $lines.ToArray()
+}
+
+# Draws the monitor: writes the lines that differ from Previous and returns the lines on screen.
+function Write-Monitor([hashtable]$S, [int]$Width, [int]$Height, [string[]]$Previous, [datetime]$Now) {
+    $lines = @(New-Frame $S $Width $Height $Now)
+    # the frame has a minimum height; more lines than the window would scroll it
+    if ($lines.Count -gt $Height) { $lines = @($lines[0..($Height - 1)]) }
+    $out = Get-FrameDiff $lines $Previous
+    if ($out) { [Console]::Out.Write($out) }
+    return , ([string[]]$lines)
 }
 
 # Only the lines that differ from the previous frame, each placed with an absolute sequence.
@@ -1379,6 +1390,12 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
             if ($ids.Count -eq 0) { return $plan }
             $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) stack '$project'"
             if ($verb -eq 'stop') { $what += " ($($ids.Count) active containers)?" }
+            elseif ($verb -eq 'restart') {
+                # restart includes the stopped containers, like docker compose restart: say how many
+                $stopped = @(Get-GroupIds $Snapshot $project 'inactive').Count
+                if ($stopped -gt 0) { $what += " ($($ids.Count) containers, $stopped stopped)?" }
+                else { $what += " ($($ids.Count) containers)?" }
+            }
             else { $what += " ($($ids.Count) containers)?" }
             $plan.Prompts = [string[]]@($what)
             $plan.Description = "$verb stack $project"
@@ -1458,14 +1475,22 @@ function Get-EngineFailure([string]$Description, [object]$Result) {
     return "${Description}: FAILED $($script:Sym.Dash) $text"
 }
 
-# A coloured line on the last row of the window.
+# A coloured line on the last row of the window, in at most Width - 1 columns: the last
+# column stays free, so the line never wraps and the screen does not scroll.
 function Get-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
-    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width) }
+    $max = [Math]::Max(1, $Width - 1)
+    if ($Text.Length -gt $max) { $Text = $Text.Substring(0, $max) }
     return $script:Esc + "[$Height;1H" + $Colour + $Text + $script:Reset + $script:ClrEol
 }
 
-function Write-StatusLine([string]$Text, [string]$Colour, [int]$Width, [int]$Height) {
-    [Console]::Out.Write((Get-StatusLine $Text $Colour $Width $Height))
+# The window as it is now: a line written after waiting for a key uses the size of that moment.
+function Get-WindowSize {
+    return @{ Width = [Console]::WindowWidth; Height = [Math]::Max(1, [Console]::WindowHeight) }
+}
+
+function Write-StatusLine([string]$Text, [string]$Colour) {
+    $size = Get-WindowSize
+    [Console]::Out.Write((Get-StatusLine $Text $Colour $size.Width $size.Height))
 }
 
 # Only y / Y confirms; Ctrl+C quits the monitor like in bash (trap 'exit 130' INT).
@@ -1476,10 +1501,53 @@ function Get-ConfirmationAnswer([ConsoleKeyInfo]$Key) {
     return 'no'
 }
 
-# Red line on the last row.
-function Read-Confirmation([string]$Prompt, [int]$Width, [int]$Height) {
-    Write-StatusLine " $Prompt [y/N] " ($script:BgRed + $script:FgWhite + $script:Bold) $Width $Height
-    return Get-ConfirmationAnswer ([Console]::ReadKey($true))
+# The confirmation line " <prompt> [y/N] " in at most Width - 1 columns: the last column
+# stays free, so the line never wraps. When it does not fit, the quoted name is shortened,
+# since the counts and [y/N] are what the answer needs; on a very narrow window the end is cut.
+function Format-Confirmation([string]$Prompt, [int]$Width) {
+    $max = [Math]::Max(1, $Width - 1)
+    $line = " $Prompt [y/N] "
+    if ($line.Length -le $max) { return $line }
+    $open = $line.IndexOf("'")
+    $close = -1
+    if ($open -ge 0) { $close = $line.IndexOf("'", $open + 1) }
+    if ($close -gt $open + 2) {
+        $name = $line.Substring($open + 1, $close - $open - 1)
+        $keep = [Math]::Max(1, $name.Length - ($line.Length - $max) - 1)
+        # only when it saves room: 'xy' -> 'x' plus the ellipsis is just as long
+        if ($keep + 1 -lt $name.Length) {
+            $line = $line.Substring(0, $open + 1) + $name.Substring(0, $keep) + $script:Sym.Ellipsis + $line.Substring($close)
+        }
+    }
+    if ($line.Length -gt $max) { $line = $line.Substring(0, $max) }
+    return $line
+}
+
+# A key if one comes within 100 ms, otherwise $null.
+function Read-KeyIfAvailable {
+    Wait-KeyOrTimeout 100
+    if ([Console]::KeyAvailable) { return [Console]::ReadKey($true) }
+    return $null
+}
+
+# Red line on the last row. While it waits for the key, a window that differs from Drawn
+# (Width, Height of the frame on screen) gets the monitor drawn again by Redraw and the line
+# written again at the new size; Drawn is updated, for a second confirmation of the same
+# action. A resize that came just before the key of the action is drawn at the first wait.
+function Read-Confirmation([string]$Prompt, [scriptblock]$Redraw, [hashtable]$Drawn) {
+    $colour = $script:BgRed + $script:FgWhite + $script:Bold
+    Write-StatusLine (Format-Confirmation $Prompt (Get-WindowSize).Width) $colour
+    while ($true) {
+        $key = Read-KeyIfAvailable
+        if ($null -ne $key) { return Get-ConfirmationAnswer $key }
+        $now = Get-WindowSize
+        if ($now.Width -ne $Drawn.Width -or $now.Height -ne $Drawn.Height) {
+            $Drawn.Width = $now.Width
+            $Drawn.Height = $now.Height
+            & $Redraw
+            Write-StatusLine (Format-Confirmation $Prompt $now.Width) $colour
+        }
+    }
 }
 
 # ---------------- SHELL ----------------
@@ -1721,7 +1789,8 @@ function Get-ViewerFrame([string]$Title, [string[]]$Lines, [hashtable]$V, [int]$
     elseif ($V.Note) { $status += "  /$($V.Search): $($V.Note)" }
     elseif ($V.Search -and $V.Match -ge 0) { $status += "  /$($V.Search): match at line $($V.Match + 1)" }
     elseif ($V.Search) { $status += "  /$($V.Search)" }
-    $rows.Add($script:Esc + '[7m' + (Format-Fit $status $Width 'l') + $script:Reset)
+    # the last column stays free, as on every line written on the last row; ClrEol clears it
+    $rows.Add($script:Esc + '[7m' + (Format-Fit $status ([Math]::Max(1, $Width - 1)) 'l') + $script:Reset + $script:ClrEol)
     return $rows.ToArray()
 }
 
@@ -1736,8 +1805,9 @@ function Show-TextViewer([string]$Title, [string[]]$Lines, [bool]$StartAtEnd) {
     $dirty = $true
     $first = $true
     while ($true) {
-        $w = [Console]::WindowWidth
-        $h = [Math]::Max(1, [Console]::WindowHeight)
+        $size = Get-WindowSize
+        $w = $size.Width
+        $h = $size.Height
         $body = [Math]::Max(0, $h - 1)
         if ($first) {
             if ($StartAtEnd) { $V.Top = [Math]::Max(0, $text.Count - $body) }
@@ -1997,6 +2067,11 @@ function Start-Kontop {
         $lastW = -1
         $lastH = -1
         $redraw = $true
+        # during a confirmation: the monitor at the new size, with the data already on screen
+        $redrawMonitor = {
+            $size = Get-WindowSize
+            [void](Write-Monitor $S $size.Width $size.Height @() ([datetime]::Now))
+        }
         :main while ($true) {
             $now = [datetime]::Now
             # Version first: a snapshot read after it is at least that new
@@ -2009,8 +2084,9 @@ function Start-Kontop {
                 $redraw = $true
             }
             $lastError = $err
-            $w = [Console]::WindowWidth
-            $h = [Math]::Max(1, [Console]::WindowHeight)
+            $size = Get-WindowSize
+            $w = $size.Width
+            $h = $size.Height
             if ($w -ne $lastW -or $h -ne $lastH) {
                 # after a resize everything is rewritten
                 $prev = @()
@@ -2030,12 +2106,7 @@ function Start-Kontop {
                 $redraw = $true
             }
             if ($redraw) {
-                $lines = @(New-Frame $S $w $h $now)
-                # the frame has a minimum height; more lines than the window would scroll it
-                if ($lines.Count -gt $h) { $lines = @($lines[0..($h - 1)]) }
-                $out = Get-FrameDiff $lines $prev
-                if ($out) { [Console]::Out.Write($out) }
-                $prev = $lines
+                $prev = Write-Monitor $S $w $h $prev $now
                 $redraw = $false
             }
 
@@ -2064,13 +2135,15 @@ function Start-Kontop {
                             break
                         }
                         $confirmed = $plan.Prompts.Count -gt 0
+                        # the size of the frame on screen, kept up to date by the confirmations
+                        $drawn = @{ Width = $lastW; Height = $lastH }
                         foreach ($q in $plan.Prompts) {
-                            $answer = Read-Confirmation $q $w $h
+                            $answer = Read-Confirmation $q $redrawMonitor $drawn
                             if ($answer -eq 'interrupt') { $code = 130; break main }
                             if ($answer -ne 'yes') { $confirmed = $false; break }
                         }
                         if ($confirmed) {
-                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                            Write-StatusLine " $($plan.Description): in progress$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack)
                             $S.Msg = Invoke-EngineAction $plan.Description $plan.Arguments $invoker
                             $S.MsgTime = [datetime]::Now
                             # the refresher bumps Version, which re-reads the view; no extra fast-refresh state is needed
@@ -2091,7 +2164,7 @@ function Start-Kontop {
                             break
                         }
                         $item = $rows[$S.Selected].Item
-                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack) $w $h
+                        Write-StatusLine " ${kind}: loading$($script:Sym.Ellipsis) " ($script:BgCyan + $script:FgBlack)
                         $source = Get-ViewerSource $kind ([string]$item.Id) $invoker
                         if ($source.Message) {
                             $S.Msg = $source.Message
