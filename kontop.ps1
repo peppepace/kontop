@@ -859,8 +859,16 @@ function Get-ItemValue([object]$Item, [string]$Key) {
     return ''
 }
 
-# One string per screen row. Full-width lines carry no clear-to-EOL: past the last column it
-# would erase the last character. Updates $S.Offset to keep the selection in the window.
+# Line followed by clear-to-EOL only when its Visible columns are fewer than the window Width:
+# with autowrap off, after a character in the last column the clear would erase it.
+function Add-ClearToEnd([string]$Line, [int]$Visible, [int]$Width) {
+    if ($Visible -lt $Width) { return $Line + $script:ClrEol }
+    return $Line
+}
+
+# One string per screen row. Lines that reach the window carry no clear-to-EOL (Add-ClearToEnd):
+# the frame is at least 40 columns wide, the window may be narrower. Updates $S.Offset to keep
+# the selection in the window.
 function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [datetime]::Now) {
     $cols = [Math]::Max(40, $Width)
     $visible = [Math]::Max(1, $Height - 5)
@@ -905,7 +913,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
     if ($showMsg) {
         $text = ' ' + [string]$S.Msg
         if ($text.Length -gt $cols - 1) { $text = $text.Substring(0, $cols - 1) }
-        $lines.Add($script:FgYellow + $script:Bold + $text + $script:Reset + $script:ClrEol)
+        $lines.Add((Add-ClearToEnd ($script:FgYellow + $script:Bold + $text + $script:Reset) $text.Length $Width))
     }
     else {
         $S.Msg = ''
@@ -919,7 +927,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if (-not $S.ShowAll) { $status += '   [active only]' }
         if ($S.Group) { $status += '   [groups]' }
         if ($status.Length -gt $cols - 1) { $status = $status.Substring(0, $cols - 1) }
-        $lines.Add($script:Dim + $status + $script:Reset + $script:ClrEol)
+        $lines.Add((Add-ClearToEnd ($script:Dim + $status + $script:Reset) $status.Length $Width))
     }
 
     $widths = @($script:ColW)
@@ -987,10 +995,11 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if ($isSel) {
             $lines.Add($script:BgCyan + $script:FgBlack + (Format-Fit $sb.ToString() $cols 'l') + $script:Reset)
         }
-        else { $lines.Add($sb.ToString() + $script:ClrEol) }
+        else { $lines.Add((Add-ClearToEnd $sb.ToString() $vis $Width)) }
     }
 
-    $lines.Add((Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)) + $script:ClrEol)
+    $footer = Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)
+    $lines.Add((Add-ClearToEnd $footer $script:ColourRegex.Replace($footer, '').Length $Width))
     return $lines.ToArray()
 }
 
