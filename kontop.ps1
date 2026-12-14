@@ -1530,20 +1530,22 @@ function Read-KeyIfAvailable {
     return $null
 }
 
-# Red line on the last row. While it waits for the key, a resized window gets the monitor
-# drawn again by Redraw and the line written again at the new size.
-function Read-Confirmation([string]$Prompt, [scriptblock]$Redraw) {
+# Red line on the last row. While it waits for the key, a window that differs from Drawn
+# (Width, Height of the frame on screen) gets the monitor drawn again by Redraw and the line
+# written again at the new size; Drawn is updated, for a second confirmation of the same
+# action. A resize that came just before the key of the action is drawn at the first wait.
+function Read-Confirmation([string]$Prompt, [scriptblock]$Redraw, [hashtable]$Drawn) {
     $colour = $script:BgRed + $script:FgWhite + $script:Bold
-    $size = Get-WindowSize
-    Write-StatusLine (Format-Confirmation $Prompt $size.Width) $colour
+    Write-StatusLine (Format-Confirmation $Prompt (Get-WindowSize).Width) $colour
     while ($true) {
         $key = Read-KeyIfAvailable
         if ($null -ne $key) { return Get-ConfirmationAnswer $key }
         $now = Get-WindowSize
-        if ($now.Width -ne $size.Width -or $now.Height -ne $size.Height) {
-            $size = $now
+        if ($now.Width -ne $Drawn.Width -or $now.Height -ne $Drawn.Height) {
+            $Drawn.Width = $now.Width
+            $Drawn.Height = $now.Height
             & $Redraw
-            Write-StatusLine (Format-Confirmation $Prompt $size.Width) $colour
+            Write-StatusLine (Format-Confirmation $Prompt $now.Width) $colour
         }
     }
 }
@@ -2133,8 +2135,10 @@ function Start-Kontop {
                             break
                         }
                         $confirmed = $plan.Prompts.Count -gt 0
+                        # the size of the frame on screen, kept up to date by the confirmations
+                        $drawn = @{ Width = $lastW; Height = $lastH }
                         foreach ($q in $plan.Prompts) {
-                            $answer = Read-Confirmation $q $redrawMonitor
+                            $answer = Read-Confirmation $q $redrawMonitor $drawn
                             if ($answer -eq 'interrupt') { $code = 130; break main }
                             if ($answer -ne 'yes') { $confirmed = $false; break }
                         }
