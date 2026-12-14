@@ -2205,6 +2205,10 @@ function Start-Kontop {
                         $prev = @()
                     }
                 }
+                # The screen was used (help, viewer, logs, shell, a prompt or the progress
+                # line): the monitor is drawn before the next queued key, which stays in the
+                # console buffer. Outside the switch, break leaves the while.
+                if ($prev.Count -eq 0) { break }
             }
         }
     }
