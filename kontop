@@ -254,8 +254,9 @@ set_charset() {
 set_charset UTF-8                  # until the start-up reads the terminal's character set
 
 # fit VAR WIDTH l|r TEXT — truncates or pads TEXT to WIDTH characters and
-# assigns it to VAR. It counts characters, not bytes (unlike printf '%-*s'),
-# so '→' and the like do not shift the columns.
+# assigns it to VAR. With a UTF-8 locale it counts characters, not bytes (unlike
+# printf '%-*s'), so '→' and the like do not shift the columns; with any other
+# locale bash counts bytes, and the symbols are ASCII there (set_charset).
 fit() {
   local _fs=${4:0:$2} _fp
   local -i _fn=$(( $2 - ${#_fs} ))
