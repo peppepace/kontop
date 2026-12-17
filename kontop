@@ -97,7 +97,7 @@ FILTER=""                          # substring searched in name and project
 declare -i FILTER_EDIT=0           # 1 = the filter is being typed
 declare -i SELECTED=0 OFFSET=0 COUNT=0
 declare -i NTOTAL=0 NSHOWN=0       # existing / shown containers
-TOTAL_CPU=0 TOTAL_MEM=0            # float strings: handled by awk, NOT -i
+CPU_PCT="0.0" MEM_PCT="0.0"        # meter percentages ("12.3"), set by update_stats with the data
 declare -a RAW=()                  # full snapshot, one line per container
 declare -a DATA=()                 # displayed rows (containers and group headers)
 declare -a KEYS=()                 # for each DATA row: container ID or "@G:project"
@@ -112,6 +112,7 @@ ENGINE_LABEL=""                    # the engine name as shown: printable ASCII o
 declare -i TERM_UTF8=1             # TERM_UTF8, ELL and the SYM_ symbols: see set_charset
 declare -i NEED_REDRAW=0
 declare -i RESIZED=0               # set by WINCH, cleared by the main loop and confirm when they draw
+declare -i TERM_ROWS=24 TERM_COLS=80 SIZE_STALE=1   # window size: see term_size
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
 declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
@@ -806,15 +807,21 @@ update_stats() {
     keyed+=("${gkey}"$'\t'"${key}"$'\t'"${line}")
   done
 
-  # totals (sum of CPU% and MEM% over ALL containers, including those hidden
-  # by the filter) via awk: bash has no floating point.
-  TOTAL_CPU=0; TOTAL_MEM=0
+  # Meter percentages, from the totals over ALL containers (including those
+  # hidden by the filter), via awk: bash has no floating point. Computed here,
+  # with the data, so that draw starts no process. CPU: the sum of CPU% over the
+  # cores. MEM: the used memory over the engine's total, or without the total
+  # the sum of MEM%; at most 100.
+  CPU_PCT="0.0"; MEM_PCT="0.0"
   if (( ${#RAW[@]} > 0 )); then
-    read -r TOTAL_CPU TOTAL_MEM < <(
-      printf '%s\n' "${RAW[@]}" | awk -F'\t' '
+    read -r CPU_PCT MEM_PCT < <(
+      printf '%s\n' "${RAW[@]}" | awk -F'\t' -v cores="$CORES" -v memu="$TOTAL_MEMU" -v memt="$MEM_TOTAL" '
         { c=$5; m=$6; gsub(/,/,".",c); gsub(/,/,".",m)
           gsub(/[^0-9.]/,"",c); gsub(/[^0-9.]/,"",m); C+=c+0; M+=m+0 }
-        END { printf "%.4f %.4f", C+0, M+0 }'
+        END { if (cores < 1) cores = 1
+              mp = (memt > 0) ? 100 * memu / memt : M
+              if (mp > 100) mp = 100
+              printf "%.1f %.1f", C / cores, mp }'
     )
   fi
 
@@ -882,7 +889,7 @@ update_stats() {
 }
 
 # ---------------- UI COMPONENTS ----------------
-# htop-style bar: LABEL[||||||||          12.3%]
+# htop-style bar in R_METER: LABEL[||||||||          12.3%]
 draw_meter() {
   local label=$1 pct=$2 width=$3 detail=$4
   # $pct comes from awk already in the "12.3" form: no conversion in bash.
@@ -902,7 +909,17 @@ draw_meter() {
   local bar="" sp="" i
   for (( i=0; i<filled; i++ )); do bar+="|"; done
   for (( i=0; i<empty;  i++ )); do sp+=" "; done
-  printf '%s' "${BOLD}${label}${RESET}${DIM}[${RESET}${color}${bar}${RESET}${sp} ${BOLD}${pctlabel}${RESET}${DIM}]${RESET}"
+  R_METER="${BOLD}${label}${RESET}${DIM}[${RESET}${color}${bar}${RESET}${sp} ${BOLD}${pctlabel}${RESET}${DIM}]${RESET}"
+}
+
+# term_size — the window size in TERM_ROWS and TERM_COLS. tput runs only when the
+# size may have changed (SIZE_STALE, set at start-up, by WINCH and by invalidate),
+# so a normal redraw starts no process. SIZE_STALE is cleared before reading: a
+# WINCH that comes during the read leaves it set for the next time.
+term_size() {
+  (( SIZE_STALE )) || return 0
+  SIZE_STALE=0
+  TERM_ROWS=$(tput lines); TERM_COLS=$(tput cols)
 }
 
 # Footer in R_FOOT, at most $1 - 1 columns wide (the last column stays free),
@@ -931,7 +948,7 @@ footer() {
 
 draw() {
   local rows cols width eol
-  rows=$(tput lines); cols=$(tput cols)
+  term_size; rows=$TERM_ROWS; cols=$TERM_COLS
   width=$cols                         # the window; the frame is at least 40 columns
   (( cols < 40 )) && cols=40
   local visible=$(( rows - 5 ))
@@ -962,19 +979,15 @@ draw() {
 
   # --- CPU / MEM meters ---
   local meter_w=$(( cols - 6 ))
-  local cpu_pct mem_pct
-  cpu_pct=$(LC_ALL=C awk -v a="$TOTAL_CPU" -v b="$CORES" 'BEGIN{ if(b<1)b=1; printf "%.1f", a/b }')
-  L+=("$(draw_meter 'CPU ' "$cpu_pct" "$meter_w")")
+  draw_meter 'CPU ' "$CPU_PCT" "$meter_w"; L+=("$R_METER")
   if (( MEM_TOTAL > 0 )); then
     local mem_detail
-    mem_pct=$(LC_ALL=C awk -v u="$TOTAL_MEMU" -v t="$MEM_TOTAL" 'BEGIN{ m=100*u/t; if(m>100)m=100; printf "%.1f", m }')
     fmt_bytes "$TOTAL_MEMU"; mem_detail=$R_HUMAN
     fmt_bytes "$MEM_TOTAL"; mem_detail+="/$R_HUMAN"
-    L+=("$(draw_meter 'MEM ' "$mem_pct" "$meter_w" "$mem_detail")")
+    draw_meter 'MEM ' "$MEM_PCT" "$meter_w" "$mem_detail"; L+=("$R_METER")
   else
-    # without the total, the sum of the per-container MEM% as before
-    mem_pct=$(LC_ALL=C awk -v m="$TOTAL_MEM" 'BEGIN{ if(m>100)m=100; printf "%.1f", m }')
-    L+=("$(draw_meter 'MEM ' "$mem_pct" "$meter_w")")
+    # without the total, the sum of the per-container MEM% (update_stats)
+    draw_meter 'MEM ' "$MEM_PCT" "$meter_w"; L+=("$R_METER")
   fi
 
   # Sort direction: ▲ ascending, ▼ descending.
@@ -1160,8 +1173,8 @@ draw() {
 }
 
 # The screen has been dirtied (confirmation, help, less, shell, resize): the
-# next draw must rewrite every line.
-invalidate() { PREV_FRAME=(); }
+# next draw must rewrite every line, and reads the window size again.
+invalidate() { PREV_FRAME=(); SIZE_STALE=1; }
 
 show_help() {
   local b=$BOLD r=$RESET
@@ -1271,12 +1284,12 @@ set_sort() {
 # the last column stays free, so the line never wraps and the screen does not
 # scroll. Every line written there outside the monitor goes through here.
 status_line() {
-  local rows text=$2
+  local text=$2
   local -i max
-  rows=$(tput lines)
-  max=$(( $(tput cols) - 1 ))
+  term_size
+  max=$(( TERM_COLS - 1 ))
   (( max < 1 )) && max=1
-  printf '%s' "${ESC}[${rows};1H${1}${text:0:max}${RESET}${CLR_EOL}"
+  printf '%s' "${ESC}[${TERM_ROWS};1H${1}${text:0:max}${RESET}${CLR_EOL}"
 }
 
 # fit_confirm TEXT COLS — the confirmation line " TEXT [y/N] " in R_FIT, at most
@@ -1308,7 +1321,7 @@ fit_confirm() {
 confirm() {
   local msg=$1 ans
   local -i rc
-  fit_confirm "$msg" "$(tput cols)"
+  term_size; fit_confirm "$msg" "$TERM_COLS"
   status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
   while true; do
     IFS= read -rsn1 -t "$TICK" ans; rc=$?
@@ -1321,7 +1334,7 @@ confirm() {
     if (( RESIZED )); then
       RESIZED=0
       invalidate; draw
-      fit_confirm "$msg" "$(tput cols)"
+      term_size; fit_confirm "$msg" "$TERM_COLS"
       status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
     fi
   done
@@ -1711,7 +1724,7 @@ detect_engine_info
 trap full_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'NEED_REDRAW=1; RESIZED=1' WINCH
+trap 'NEED_REDRAW=1; RESIZED=1; SIZE_STALE=1' WINCH
 
 tput smcup 2>/dev/null && ALT_SCREEN=1
 term_save
