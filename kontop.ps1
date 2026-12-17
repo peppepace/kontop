@@ -8,7 +8,7 @@
 # This file must stay pure ASCII: Windows PowerShell 5.1 reads scripts without
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
-# Same version as the bash script: keep the two in step.
+# Same version as the bash script (checked by .github/check-version.sh in CI).
 $script:KontopVersion = '1.3.1'
 
 $script:Sym = @{
