@@ -109,8 +109,7 @@ declare -i PREV_ROWS=0 PREV_COLS=0
 CUR_KEY=""                         # key of the selected row: the selection follows it
 REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
 ENGINE_LABEL=""                    # the engine name as shown: printable ASCII only
-declare -i TERM_UTF8=1
-ELL="…"                            # "..." on a terminal that is not UTF-8
+declare -i TERM_UTF8=1             # TERM_UTF8, ELL and the SYM_ symbols: see set_charset
 declare -i NEED_REDRAW=0
 declare -i RESIZED=0               # set by WINCH, cleared by the main loop and confirm when they draw
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
@@ -241,9 +240,23 @@ fmt_memu() {
   fmt_bytes "$limit"; R_MEMU+=" / $R_HUMAN"
 }
 
+# set_charset CHARMAP — TERM_UTF8 and the symbols for the character set of the
+# terminal (locale charmap). Without UTF-8 bash counts every byte as a character,
+# so a symbol such as '▲' would count 3 and shift the columns: ASCII instead.
+set_charset() {
+  case "$1" in
+    UTF-8|utf-8|UTF8|utf8)
+      TERM_UTF8=1; ELL="…" SYM_UP="▲" SYM_DOWN="▼" SYM_GROUP="▾" SYM_ARROW="→" SYM_DASH="—" SYM_KEYUP="↑" SYM_KEYDOWN="↓" ;;
+    *)
+      TERM_UTF8=0; ELL="..." SYM_UP="^" SYM_DOWN="v" SYM_GROUP="v" SYM_ARROW="->" SYM_DASH="-" SYM_KEYUP="^" SYM_KEYDOWN="v" ;;
+  esac
+}
+set_charset UTF-8                  # until the start-up reads the terminal's character set
+
 # fit VAR WIDTH l|r TEXT — truncates or pads TEXT to WIDTH characters and
-# assigns it to VAR. It counts characters, not bytes (unlike printf '%-*s'),
-# so '→' and the like do not shift the columns.
+# assigns it to VAR. With a UTF-8 locale it counts characters, not bytes (unlike
+# printf '%-*s'), so '→' and the like do not shift the columns; with any other
+# locale bash counts bytes, and the symbols are ASCII there (set_charset).
 fit() {
   local _fs=${4:0:$2} _fp
   local -i _fn=$(( $2 - ${#_fs} ))
@@ -612,7 +625,7 @@ format_ports() {
     if [[ "$host" == *:* ]]; then hport=${host##*:}; hip=${host%:*}; else hport=$host; hip=""; fi
     case "$hip" in 0.0.0.0|::|'[::]'|:|'') hip="" ;; esac
     label="${hip:+${hip}:}${hport}"
-    [[ "$hport" != "$cport" ]] && label+="→${cport}"
+    [[ "$hport" != "$cport" ]] && label+="${SYM_ARROW}${cport}"
     [[ "$proto" != tcp ]] && label+="/${proto}"
     [[ ",${out}," == *",${label},"* ]] && continue
     out+="${out:+,}${label}"
@@ -967,9 +980,9 @@ draw() {
   # Sort direction: ▲ ascending, ▼ descending.
   local arrow
   if [[ "$SORT" == "name" ]]; then
-    if (( SORT_REV )); then arrow="▼"; else arrow="▲"; fi
+    if (( SORT_REV )); then arrow=$SYM_DOWN; else arrow=$SYM_UP; fi
   else
-    if (( SORT_REV )); then arrow="▲"; else arrow="▼"; fi
+    if (( SORT_REV )); then arrow=$SYM_UP; else arrow=$SYM_DOWN; fi
   fi
 
   # --- status line (or outcome of the last action, for MSG_TTL seconds) ---
@@ -1050,7 +1063,7 @@ draw() {
     if [[ "$line" == "@G${TAB}"* ]]; then
       IFS=$'\t' read -r _ gname gn gact <<< "$line"
       [[ "$gname" == "-" ]] && gname="(no project)"
-      fit cell "$cols" l " ▾ ${gname}  (${gact}/${gn} active)"
+      fit cell "$cols" l " ${SYM_GROUP} ${gname}  (${gact}/${gn} active)"
       if (( selected )); then
         L+=("${BG_CYAN}${FG_BLACK}${cell}${RESET}")
       else
@@ -1154,10 +1167,10 @@ show_help() {
   local b=$BOLD r=$RESET
   printf '%s' "${CLR_ALL}${HOME_}"
   printf '%s\n' \
-    "${b} ${SELF} ${KONTOP_VERSION} — keys${r}" \
+    "${b} ${SELF} ${KONTOP_VERSION} ${SYM_DASH} keys${r}" \
     "" \
     "${b} Navigation${r}" \
-    "   ↑ ↓  k j        previous / next row" \
+    "   ${SYM_KEYUP} ${SYM_KEYDOWN}  k j        previous / next row" \
     "   PgUp PgDn       page                  g G  Home End   top / bottom of the list" \
     "" \
     "${b} View${r}" \
@@ -1328,7 +1341,7 @@ engine_action() {
   else
     err=${err##*"$NL"}                       # last line of the error
     printable "$err"
-    set_msg "${what}: FAILED — ${R_PRINTABLE:-unknown error}"
+    set_msg "${what}: FAILED ${SYM_DASH} ${R_PRINTABLE:-unknown error}"
   fi
   refresh_now
 }
@@ -1500,7 +1513,7 @@ action_logs() {
   fi
 
   printf '%s' "${CLR_ALL}${HOME_}"
-  printf '%s\n' "${BOLD}Logs of ${SEL_NAME} (${SEL_ID}) — live follow${RESET}"
+  printf '%s\n' "${BOLD}Logs of ${SEL_NAME} (${SEL_ID}) ${SYM_DASH} live follow${RESET}"
   printf '%s\n' "${DIM}q or ESC: back to the monitor   (L from the monitor: logs in less, to scroll and search)${RESET}"
   printf '%s\n' "------------------------------------------------------------"
 
@@ -1678,11 +1691,8 @@ command -v awk  >/dev/null 2>&1 || { printf '%s\n' "Error: 'awk' not found." >&2
 command -v less >/dev/null 2>&1 && HAS_LESS=1
 command -v sed  >/dev/null 2>&1 || { printf '%s\n' "Error: 'sed' not found." >&2; exit 1; }
 command -v mkfifo >/dev/null 2>&1 || { printf '%s\n' "Error: 'mkfifo' not found." >&2; exit 1; }
-# Character set of the terminal, for the C1 rule of log_filter and for ELL.
-case "$(locale charmap 2>/dev/null)" in
-  UTF-8|utf-8|UTF8|utf8) TERM_UTF8=1; ELL="…" ;;
-  *)                     TERM_UTF8=0; ELL="..." ;;
-esac
+# Character set of the terminal, for the C1 rule of log_filter and the symbols.
+set_charset "$(locale charmap 2>/dev/null)"
 if printf '' | sed -u -e '' >/dev/null 2>&1; then SED_UNBUF="-u"
 elif printf '' | sed -l -e '' >/dev/null 2>&1; then SED_UNBUF="-l"
 fi
