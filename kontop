@@ -56,8 +56,8 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
   exit 1
 fi
 
-# Same version as kontop.ps1: keep the two in step.
-KONTOP_VERSION="1.3.1"
+# Same version as kontop.ps1 (checked by .github/check-version.sh in CI).
+KONTOP_VERSION="1.3.2"
 RELEASES_API="https://api.github.com/repos/peppepace/kontop/releases/latest"
 RELEASES_PAGE="https://github.com/peppepace/kontop/releases/latest"
 
@@ -109,8 +109,9 @@ declare -i PREV_ROWS=0 PREV_COLS=0
 CUR_KEY=""                         # key of the selected row: the selection follows it
 REFRESH_PID="" WORKDIR="" SNAP="" LOG_PID="" LOG_FILTER_PID="" LOG_FIFO=""
 ENGINE_LABEL=""                    # the engine name as shown: printable ASCII only
-declare -i TERM_UTF8=1
+declare -i TERM_UTF8=1             # TERM_UTF8, ELL and the SYM_ symbols: see set_charset
 declare -i NEED_REDRAW=0
+declare -i RESIZED=0               # set by WINCH, cleared by the main loop and confirm when they draw
 declare -i PAGE_ROWS=10            # list rows on screen, set by draw; 10 before the first frame
 declare -i CORES=1
 declare -i MEM_TOTAL=0 TOTAL_MEMU=0   # bytes: engine memory, used by all containers
@@ -130,7 +131,7 @@ RESET="${ESC}[0m";  BOLD="${ESC}[1m";  DIM="${ESC}[2m"
 FG_BLACK="${ESC}[30m"; FG_RED="${ESC}[31m"; FG_GREEN="${ESC}[32m"
 FG_YELLOW="${ESC}[33m"; FG_WHITE="${ESC}[97m"
 BG_GREEN="${ESC}[42m"; BG_CYAN="${ESC}[46m"; BG_RED="${ESC}[41m"
-HOME_="${ESC}[H"; CLR_EOL="${ESC}[K"; CLR_EOS="${ESC}[J"; CLR_ALL="${ESC}[2J"
+HOME_="${ESC}[H"; CLR_EOL="${ESC}[K"; CLR_ALL="${ESC}[2J"
 # Around every screen update: autowrap off (a line that is too long is clipped
 # instead of scrolling the screen) and "synchronized output" (mode 2026: the
 # terminal shows the update all at once; terminals that do not know it ignore
@@ -239,9 +240,23 @@ fmt_memu() {
   fmt_bytes "$limit"; R_MEMU+=" / $R_HUMAN"
 }
 
+# set_charset CHARMAP — TERM_UTF8 and the symbols for the character set of the
+# terminal (locale charmap). Without UTF-8 bash counts every byte as a character,
+# so a symbol such as '▲' would count 3 and shift the columns: ASCII instead.
+set_charset() {
+  case "$1" in
+    UTF-8|utf-8|UTF8|utf8)
+      TERM_UTF8=1; ELL="…" SYM_UP="▲" SYM_DOWN="▼" SYM_GROUP="▾" SYM_ARROW="→" SYM_DASH="—" SYM_KEYUP="↑" SYM_KEYDOWN="↓" ;;
+    *)
+      TERM_UTF8=0; ELL="..." SYM_UP="^" SYM_DOWN="v" SYM_GROUP="v" SYM_ARROW="->" SYM_DASH="-" SYM_KEYUP="^" SYM_KEYDOWN="v" ;;
+  esac
+}
+set_charset UTF-8                  # until the start-up reads the terminal's character set
+
 # fit VAR WIDTH l|r TEXT — truncates or pads TEXT to WIDTH characters and
-# assigns it to VAR. It counts characters, not bytes (unlike printf '%-*s'),
-# so '→' and the like do not shift the columns.
+# assigns it to VAR. With a UTF-8 locale it counts characters, not bytes (unlike
+# printf '%-*s'), so '→' and the like do not shift the columns; with any other
+# locale bash counts bytes, and the symbols are ASCII there (set_charset).
 fit() {
   local _fs=${4:0:$2} _fp
   local -i _fn=$(( $2 - ${#_fs} ))
@@ -610,7 +625,7 @@ format_ports() {
     if [[ "$host" == *:* ]]; then hport=${host##*:}; hip=${host%:*}; else hport=$host; hip=""; fi
     case "$hip" in 0.0.0.0|::|'[::]'|:|'') hip="" ;; esac
     label="${hip:+${hip}:}${hport}"
-    [[ "$hport" != "$cport" ]] && label+="→${cport}"
+    [[ "$hport" != "$cport" ]] && label+="${SYM_ARROW}${cport}"
     [[ "$proto" != tcp ]] && label+="/${proto}"
     [[ ",${out}," == *",${label},"* ]] && continue
     out+="${out:+,}${label}"
@@ -702,8 +717,9 @@ start_refresher() {
   SNAP="${WORKDIR}/snapshot"
   {
     # SIGUSR1 (sent by refresh_now after an action) asks for an immediate
-    # snapshot: it interrupts the wait and writes the updated list right away
-    # with the previous metrics, without waiting for the 'stats' sampling.
+    # snapshot: it interrupts the one-second wait and writes the updated list
+    # right away with the previous metrics. While a 'stats' call is running,
+    # bash runs the trap only when that call has finished.
     # It starts with force=1: the list shows up at once, the metrics shortly after.
     force=1
     trap 'force=1' USR1
@@ -889,15 +905,18 @@ draw_meter() {
   printf '%s' "${BOLD}${label}${RESET}${DIM}[${RESET}${color}${bar}${RESET}${sp} ${BOLD}${pctlabel}${RESET}${DIM}]${RESET}"
 }
 
-# Footer in R_FOOT, at most $1 columns wide. While the filter is being typed
-# it shows the input field.
+# Footer in R_FOOT, at most $1 - 1 columns wide (the last column stays free),
+# and its visible columns in R_FOOT_VIS. While the filter is being typed it
+# shows the input field.
 footer() {
   local -i cols=$1 used=0 need i
-  local k l
+  local k l shown
   R_FOOT=""
   if (( FILTER_EDIT )); then
-    need=$(( cols - 38 )); (( need < 1 )) && need=1
-    R_FOOT="${BOLD} Filter: ${RESET}${FILTER:0:need}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
+    need=$(( cols - 39 )); (( need < 1 )) && need=1
+    shown=${FILTER:0:need}
+    R_FOOT="${BOLD} Filter: ${RESET}${shown}${BG_CYAN} ${RESET}  ${DIM}Enter: apply   ESC: cancel${RESET}"
+    R_FOOT_VIS=$(( 38 + ${#shown} ))
     return
   fi
   for (( i=0; i<${#FOOT_ITEMS[@]}; i+=2 )); do
@@ -907,11 +926,13 @@ footer() {
     R_FOOT+="${BOLD}${FG_WHITE}${k}${RESET}${BG_CYAN}${FG_BLACK} ${l} ${RESET} "
     used+=need
   done
+  R_FOOT_VIS=$used
 }
 
 draw() {
-  local rows cols
+  local rows cols width eol
   rows=$(tput lines); cols=$(tput cols)
+  width=$cols                         # the window; the frame is at least 40 columns
   (( cols < 40 )) && cols=40
   local visible=$(( rows - 5 ))
   (( visible < 1 )) && visible=1
@@ -930,8 +951,13 @@ draw() {
 
   # The screen is composed in L, one entry per line; at the end only the lines
   # that differ from those already on screen (PREV_FRAME) are written.
-  # Full-width lines carry no CLR_EOL: past the last column it would erase the
-  # last character.
+  # Message, status line, rows of containers not selected and footer: CLR_EOL
+  # unless the line is exactly as wide as the window, where after a character in
+  # the last column it would erase it. On a wider line the characters all land
+  # on the last column (autowrap is off), and CLR_EOL empties it. The frame is at
+  # least 40 columns wide, the window (width) may be narrower: the check uses the
+  # window. Meters, header, group rows and the selected row carry no CLR_EOL:
+  # they are padded to the frame width.
   local -a L=()
 
   # --- CPU / MEM meters ---
@@ -954,14 +980,16 @@ draw() {
   # Sort direction: ▲ ascending, ▼ descending.
   local arrow
   if [[ "$SORT" == "name" ]]; then
-    if (( SORT_REV )); then arrow="▼"; else arrow="▲"; fi
+    if (( SORT_REV )); then arrow=$SYM_DOWN; else arrow=$SYM_UP; fi
   else
-    if (( SORT_REV )); then arrow="▲"; else arrow="▼"; fi
+    if (( SORT_REV )); then arrow=$SYM_UP; else arrow=$SYM_DOWN; fi
   fi
 
   # --- status line (or outcome of the last action, for MSG_TTL seconds) ---
   if [[ -n "$MSG" ]] && (( now - MSG_TS < MSG_TTL )); then
-    L+=("${FG_YELLOW}${BOLD} ${MSG:0:cols-2}${RESET}${CLR_EOL}")
+    local msgline=" ${MSG:0:cols-2}"
+    eol=""; (( ${#msgline} != width )) && eol=$CLR_EOL
+    L+=("${FG_YELLOW}${BOLD}${msgline}${RESET}${eol}")
   else
     MSG=""
     local sortlabel="NAME" statusline shown=$NSHOWN
@@ -974,7 +1002,9 @@ draw() {
     [[ -n "$FILTER" ]] && statusline+="   Filter: ${FILTER}"
     (( SHOW_ALL )) || statusline+="   [active only]"
     (( GROUP )) && statusline+="   [groups]"
-    L+=("${DIM}${statusline:0:cols-1}${RESET}${CLR_EOL}")
+    statusline=${statusline:0:cols-1}
+    eol=""; (( ${#statusline} != width )) && eol=$CLR_EOL
+    L+=("${DIM}${statusline}${RESET}${eol}")
   fi
 
   # --- column selection based on the width ---
@@ -1033,7 +1063,7 @@ draw() {
     if [[ "$line" == "@G${TAB}"* ]]; then
       IFS=$'\t' read -r _ gname gn gact <<< "$line"
       [[ "$gname" == "-" ]] && gname="(no project)"
-      fit cell "$cols" l " ▾ ${gname}  (${gact}/${gn} active)"
+      fit cell "$cols" l " ${SYM_GROUP} ${gname}  (${gact}/${gn} active)"
       if (( selected )); then
         L+=("${BG_CYAN}${FG_BLACK}${cell}${RESET}")
       else
@@ -1100,13 +1130,15 @@ draw() {
       fit selstr "$cols" l "$selstr"
       L+=("${BG_CYAN}${FG_BLACK}${selstr}${RESET}")
     else
-      L+=("${rowstr}${CLR_EOL}")
+      eol=""; (( vis != width )) && eol=$CLR_EOL
+      L+=("${rowstr}${eol}")
     fi
   done
 
   # --- footer ---
   footer "$cols"
-  L+=("${R_FOOT}${CLR_EOL}")
+  eol=""; (( R_FOOT_VIS != width )) && eol=$CLR_EOL
+  L+=("${R_FOOT}${eol}")
 
   # --- write only the lines that changed ---
   # Redrawing the whole screen at every iteration causes flicker: each line is
@@ -1135,10 +1167,10 @@ show_help() {
   local b=$BOLD r=$RESET
   printf '%s' "${CLR_ALL}${HOME_}"
   printf '%s\n' \
-    "${b} ${SELF} ${KONTOP_VERSION} — keys${r}" \
+    "${b} ${SELF} ${KONTOP_VERSION} ${SYM_DASH} keys${r}" \
     "" \
     "${b} Navigation${r}" \
-    "   ↑ ↓  k j        previous / next row" \
+    "   ${SYM_KEYUP} ${SYM_KEYDOWN}  k j        previous / next row" \
     "   PgUp PgDn       page                  g G  Home End   top / bottom of the list" \
     "" \
     "${b} View${r}" \
@@ -1235,12 +1267,66 @@ set_sort() {
   update_stats; draw
 }
 
-confirm() {
-  local msg=$1 rows ans
+# status_line COLOUR TEXT — TEXT on the last row, in at most COLS - 1 characters:
+# the last column stays free, so the line never wraps and the screen does not
+# scroll. Every line written there outside the monitor goes through here.
+status_line() {
+  local rows text=$2
+  local -i max
   rows=$(tput lines)
-  printf '%s' "${ESC}[${rows};1H${BG_RED}${FG_WHITE}${BOLD} ${msg} [y/N] ${RESET}${CLR_EOL}"
-  read -rsn1 ans
-  [[ "$ans" == [yY] ]]
+  max=$(( $(tput cols) - 1 ))
+  (( max < 1 )) && max=1
+  printf '%s' "${ESC}[${rows};1H${1}${text:0:max}${RESET}${CLR_EOL}"
+}
+
+# fit_confirm TEXT COLS — the confirmation line " TEXT [y/N] " in R_FIT, at most
+# COLS - 1 characters: the last column stays free, so the line never wraps. When
+# it does not fit, the quoted name is shortened, since the counts and [y/N] are
+# what the answer needs; on a very narrow window the end is cut.
+fit_confirm() {
+  local line=" $1 [y/N] " before name after ell=$ELL
+  local -i max=$(( $2 - 1 )) keep
+  (( max < 1 )) && max=1
+  if (( ${#line} > max )) && [[ "$line" == *"'"*"'"* ]]; then
+    before=${line%%"'"*}; name=${line#*"'"}; after=${name#*"'"}; name=${name%%"'"*}
+    keep=$(( ${#name} - (${#line} - max) - ${#ell} ))
+    (( keep < 1 )) && keep=1
+    # only when it saves room: with "..." a short name would get longer
+    (( keep + ${#ell} < ${#name} )) && line="${before}'${name:0:keep}${ell}'${after}"
+  fi
+  R_FIT=${line:0:max}
+}
+
+# While it waits for the key, a resized window gets the monitor drawn again and
+# the prompt written again at the new size. The resize is seen from RESIZED, set
+# by WINCH and cleared where the monitor is drawn for a resize (the main loop,
+# just before draw, and here): a resize that came just before the key of the
+# action, not drawn yet, is drawn here at the first tick.
+# No process is started while waiting. NEED_REDRAW is already set by the actions
+# before they ask, and it stays set, since the prompt is on the last row and the
+# main loop must redraw it.
+confirm() {
+  local msg=$1 ans
+  local -i rc
+  fit_confirm "$msg" "$(tput cols)"
+  status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
+  while true; do
+    IFS= read -rsn1 -t "$TICK" ans; rc=$?
+    (( rc == 0 )) && break
+    # A timeout exits with more than 128 on bash 4+, with 1 on bash 3, where it
+    # looks like the end of input; on a terminal in raw mode that comes only when
+    # the terminal is closed, and SIGHUP ends kontop then (unless whoever started
+    # kontop ignores SIGHUP: then this wait spins, as the main loop does).
+    (( rc > 128 || ! FRAC )) || break
+    if (( RESIZED )); then
+      RESIZED=0
+      invalidate; draw
+      fit_confirm "$msg" "$(tput cols)"
+      status_line "${BG_RED}${FG_WHITE}${BOLD}" "$R_FIT"
+    fi
+  done
+  NEED_REDRAW=1
+  (( rc == 0 )) && [[ "$ans" == [yY] ]]
 }
 
 # ---------------- ACTIONS ----------------
@@ -1248,15 +1334,14 @@ confirm() {
 # (permissions, container gone, ...) does not go unnoticed.
 #   $1 = description for the message, the rest = arguments for the engine
 engine_action() {
-  local what=$1 err rows; shift
-  rows=$(tput lines)
-  printf '%s' "${ESC}[${rows};1H${BG_CYAN}${FG_BLACK} ${what}: in progress… ${RESET}${CLR_EOL}"
+  local what=$1 err; shift
+  status_line "${BG_CYAN}${FG_BLACK}" " ${what}: in progress${ELL} "
   if err=$("$ENGINE" "$@" 2>&1 >/dev/null); then
     set_msg "${what}: ok"
   else
     err=${err##*"$NL"}                       # last line of the error
     printable "$err"
-    set_msg "${what}: FAILED — ${R_PRINTABLE:-unknown error}"
+    set_msg "${what}: FAILED ${SYM_DASH} ${R_PRINTABLE:-unknown error}"
   fi
   refresh_now
 }
@@ -1292,9 +1377,17 @@ action_restart() {
   NEED_REDRAW=1
   if [[ -n "$SEL_GROUP" ]]; then
     [[ "$SEL_GROUP" == "-" ]] && { set_msg "restart: these containers do not belong to a compose project"; return; }
+    # restart includes the stopped containers, like docker compose restart:
+    # the confirmation says how many
+    local -i stopped
+    local detail
+    group_ids "$SEL_GROUP" inactive
+    stopped=${#GIDS[@]}
     group_ids "$SEL_GROUP" all
     (( ${#GIDS[@]} == 0 )) && return
-    if confirm "Restart stack '${SEL_GROUP}' (${#GIDS[@]} containers)?"; then
+    detail="${#GIDS[@]} containers"
+    (( stopped > 0 )) && detail+=", ${stopped} stopped"
+    if confirm "Restart stack '${SEL_GROUP}' (${detail})?"; then
       engine_action "restart stack ${SEL_GROUP}" restart "${GIDS[@]}"
     fi
     return
@@ -1420,7 +1513,7 @@ action_logs() {
   fi
 
   printf '%s' "${CLR_ALL}${HOME_}"
-  printf '%s\n' "${BOLD}Logs of ${SEL_NAME} (${SEL_ID}) — live follow${RESET}"
+  printf '%s\n' "${BOLD}Logs of ${SEL_NAME} (${SEL_ID}) ${SYM_DASH} live follow${RESET}"
   printf '%s\n' "${DIM}q or ESC: back to the monitor   (L from the monitor: logs in less, to scroll and search)${RESET}"
   printf '%s\n' "------------------------------------------------------------"
 
@@ -1598,11 +1691,8 @@ command -v awk  >/dev/null 2>&1 || { printf '%s\n' "Error: 'awk' not found." >&2
 command -v less >/dev/null 2>&1 && HAS_LESS=1
 command -v sed  >/dev/null 2>&1 || { printf '%s\n' "Error: 'sed' not found." >&2; exit 1; }
 command -v mkfifo >/dev/null 2>&1 || { printf '%s\n' "Error: 'mkfifo' not found." >&2; exit 1; }
-# Character set of the terminal, for the C1 rule of log_filter.
-case "$(locale charmap 2>/dev/null)" in
-  UTF-8|utf-8|UTF8|utf8) TERM_UTF8=1 ;;
-  *)                     TERM_UTF8=0 ;;
-esac
+# Character set of the terminal, for the C1 rule of log_filter and the symbols.
+set_charset "$(locale charmap 2>/dev/null)"
 if printf '' | sed -u -e '' >/dev/null 2>&1; then SED_UNBUF="-u"
 elif printf '' | sed -l -e '' >/dev/null 2>&1; then SED_UNBUF="-l"
 fi
@@ -1621,7 +1711,7 @@ detect_engine_info
 trap full_cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-trap 'NEED_REDRAW=1' WINCH
+trap 'NEED_REDRAW=1; RESIZED=1' WINCH
 
 tput smcup 2>/dev/null && ALT_SCREEN=1
 term_save
@@ -1642,6 +1732,7 @@ while true; do
   if (( now - last_update >= 1 || NEED_REDRAW || now <= FAST_UNTIL )); then
     (( NEED_REDRAW )) && invalidate
     update_stats
+    RESIZED=0                     # before draw: a WINCH during the draw stays pending
     draw
     last_update=$now
     NEED_REDRAW=0

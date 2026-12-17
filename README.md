@@ -129,7 +129,8 @@ listed: press `a` to see it.
 ### Groups
 
 Containers are grouped by the `com.docker.compose.project` label. On a group
-row, `S` starts or stops and `r` restarts every container of the project. The
+row, `S` starts or stops and `r` restarts every container of the project,
+including the stopped ones (the confirmation says how many). The
 commands are sent straight to the engine, so the `depends_on` order of the
 compose file is **not** honoured.
 
