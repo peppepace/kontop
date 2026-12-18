@@ -230,6 +230,23 @@ The environment variables, the keys, the columns, the groups, `--version` and
 - **bash 3.2.** The screen is refreshed once per second instead of ten times
   per second, and the filter accepts ASCII characters only.
 
+## Tests
+
+The tests need nothing to install and no container engine: they use fake
+engines.
+
+- **bash:** `bash tests/run.sh` runs every suite with the bash that runs it. On
+  macOS run `/bin/bash tests/run.sh` to test bash 3.2. The suites that need a
+  real terminal use `script`. They are skipped where it is missing (Git Bash
+  on Windows).
+- **PowerShell:** `powershell -NoProfile -ExecutionPolicy Bypass -File
+  tests/kontop.Tests.ps1`, or the same with `pwsh`. Add `-Filter <text>` to run
+  only the tests whose name contains the text.
+
+The CI runs these suites and the linters (shellcheck, PSScriptAnalyzer). It
+runs bash 5 on Ubuntu, bash 3.2 on macOS, and Windows PowerShell 5.1 and
+PowerShell 7 on Windows.
+
 ## Disclaimer
 
 kontop is provided "as is", without warranty of any kind. It can stop, kill
