@@ -13,7 +13,10 @@ for suite in "$dir"/kontop-*.sh; do
   total=$((total + 1))
   name=$(basename "$suite")
   out=$("$BASH" "$suite" 2>&1); code=$?
-  if (( code == 0 )); then echo "ok   $name"
+  if (( code == 0 )); then
+    echo "ok   $name"
+    # checks the suite skipped on this machine, so that they are not missed
+    printf '%s\n' "$out" | grep '^SKIP ' | sed 's/^/     /'
   elif (( code == 77 && !strict )); then echo "SKIP $name: ${out##*: }"
   else
     echo "FAIL $name (exit $code)"
