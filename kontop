@@ -209,7 +209,7 @@ mem_bytes() {
     TB)    mult=1000000000000 ;;
     *)     return ;;
   esac
-  for (( i=0; i<${#frac}; i++ )); do scale=scale*10; done
+  for (( i=0; i<${#frac}; i++ )); do (( scale *= 10 )); done
   # 10#: a leading zero must not be read as octal
   R_BYTES=$(( ((10#$int * scale + 10#${frac:-0}) * mult + scale / 2) / scale ))
 }
@@ -364,6 +364,7 @@ term_raw()     { tput civis 2>/dev/null; stty -echo -icanon time 0 min 0; }
 # Nothing saved: kontop has not changed the terminal yet, so it is left as it is.
 term_restore() { [[ -n "$STTY_SAVED" ]] && stty "$STTY_SAVED" 2>/dev/null; tput cnorm 2>/dev/null; }
 
+# shellcheck disable=SC2329  # called by the EXIT trap
 full_cleanup() {
   term_restore
   [[ -n "$LOG_PID" ]] && kill "$LOG_PID" 2>/dev/null
@@ -849,11 +850,12 @@ update_stats() {
   # alphabetical by name, descending numeric by CPU/MEM; SORT_REV reverses it.
   # Ties are sorted by name: rows whose metric is 0 or '-' stay put instead of
   # swapping at every refresh.
-  local -a sort_opts=(-t$'\t' -k1,1)
+  # The keys are quoted: their commas are part of the key, not separators.
+  local -a sort_opts=(-t$'\t' '-k1,1')
   if [[ "$SORT" == "name" ]]; then
-    if (( SORT_REV )); then sort_opts+=(-k2,2fr); else sort_opts+=(-k2,2f); fi
+    if (( SORT_REV )); then sort_opts+=('-k2,2fr'); else sort_opts+=('-k2,2f'); fi
   else
-    if (( SORT_REV )); then sort_opts+=(-k2,2n -k3,3f); else sort_opts+=(-k2,2nr -k3,3f); fi
+    if (( SORT_REV )); then sort_opts+=('-k2,2n' '-k3,3f'); else sort_opts+=('-k2,2nr' '-k3,3f'); fi
   fi
   while IFS= read -r line; do
     sorted+=("$line")
