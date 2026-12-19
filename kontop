@@ -180,6 +180,22 @@ ps_args() {
   esac
   R_PSARGS+=(--format "$f")
 }
+# probe_ps: tries the variants and keeps the first the engine accepts in
+# PS_VARIANT, with its output in R_PSOUT (empty, PS_VARIANT unchanged, if every
+# variant fails). Called at startup in the main shell, before the refresher: the
+# refresher is a background subshell, so a variant it found would stay there,
+# unknown to key I and the messages.
+probe_ps() {
+  local v
+  R_PSOUT=""
+  ps_variants
+  for v in "${R_VARIANTS[@]}"; do
+    ps_args "$v"
+    if R_PSOUT=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null); then PS_VARIANT=$v; return 0; fi
+    R_PSOUT=""
+  done
+  return 1
+}
 # group_of PROJECT POD: the group key in R_GROUP. The compose project comes
 # first, then the pod: 'stack:shop', 'pod:web', or '-'. The colon is outside
 # the names' alphabet, so a project and a pod with the same name stay apart.
@@ -694,20 +710,16 @@ fetch_stats() {
 # Writes the snapshot to stdout: the 'ps' list (fast, read right now) joined
 # with the latest metrics read by fetch_stats.
 emit_snapshot() {
-  local ps_out v
+  local ps_out
   if [[ -n "$PS_VARIANT" ]]; then
     # The variant was accepted once: a failure now is the engine's, not the
     # template's, so the list stays empty until the engine answers again.
     ps_args "$PS_VARIANT"
     ps_out=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null) || ps_out=""
   else
-    ps_out=""
-    ps_variants
-    for v in "${R_VARIANTS[@]}"; do
-      ps_args "$v"
-      if ps_out=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null); then PS_VARIANT=$v; break; fi
-      ps_out=""
-    done
+    # not found at startup (the engine did not answer): tried again here
+    probe_ps
+    ps_out=$R_PSOUT
   fi
 
   # Nothing coming from the engine may carry control characters to the screen
@@ -1858,6 +1870,7 @@ fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
 
 detect_engine_info
+probe_ps
 
 trap full_cleanup EXIT
 trap 'exit 130' INT

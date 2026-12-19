@@ -112,6 +112,16 @@ flaky() {
 ENGINE=flaky; PS_VARIANT=podman; snap
 check variant-not-downgraded podman "$PS_VARIANT"
 
+# The refresher runs in a background subshell: a variant it finds stays there.
+# The main shell (key I, messages) must find it itself, before the refresher.
+ENGINE=fake_podman; PS_VARIANT=""
+( snap ) 
+check variant-not-from-subshell "" "$PS_VARIANT"
+probe_ps
+check probe-in-main-shell podman "$PS_VARIANT"
+order=$(tr -d '\r' < "$here/kontop" | grep -n -x -e 'probe_ps' -e 'start_refresher' | cut -d: -f2 | tr '\n' ' ')
+check probe-before-refresher 'probe_ps start_refresher ' "$order"
+
 # names from outside are filtered
 weird() {
   case "$1" in
