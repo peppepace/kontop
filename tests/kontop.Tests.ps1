@@ -155,10 +155,10 @@ Add-Test 'Remove-ControlChar' {
     Assert-Equal ('a' + [char]0xA0) (Remove-ControlChar ('a' + [char]0xA0)) 'U+00A0 kept'
 }
 
-Add-Test 'ConvertTo-SafeProject' {
-    Assert-Equal 'shop__0_x' (ConvertTo-SafeProject "shop$([char]27)]0;x") 'escape sequence'
-    Assert-Equal '-' (ConvertTo-SafeProject '') 'empty'
-    Assert-Equal 'my-app_1.x' (ConvertTo-SafeProject 'my-app_1.x') 'safe name unchanged'
+Add-Test 'ConvertTo-SafeName' {
+    Assert-Equal 'shop__0_x' (ConvertTo-SafeName "shop$([char]27)]0;x") 'escape sequence'
+    Assert-Equal '-' (ConvertTo-SafeName '') 'empty'
+    Assert-Equal 'my-app_1.x' (ConvertTo-SafeName 'my-app_1.x') 'safe name unchanged'
 }
 
 Add-Test 'ConvertTo-PrintableAscii' {
@@ -248,11 +248,18 @@ $script:TabChar = [string][char]9
 
 function New-PsLine([string[]]$Fields) { return ($Fields -join $script:TabChar) }
 
-Add-Test 'Get-PsFormat and Get-StatsFormat' {
-    $with = Get-PsFormat $true
-    Assert-Equal ('{{.ID}}' + "`t" + '{{.Names}}' + "`t" + '{{.State}}' + "`t" + 'S:{{.Status}}' + "`t" + '{{.Image}}' + "`t" + 'P:{{.Ports}}' + "`t" + 'L:{{.Label `com.docker.compose.project`}}') $with 'ps format with label'
-    Assert-True (-not $with.Contains('"')) 'ps format has no double quote'
-    Assert-Equal ('{{.ID}}' + "`t" + '{{.Names}}' + "`t" + '{{.State}}' + "`t" + 'S:{{.Status}}' + "`t" + '{{.Image}}' + "`t" + 'P:{{.Ports}}') (Get-PsFormat $false) 'ps format without label'
+Add-Test 'Get-PsCommand and Get-StatsFormat' {
+    $base = '{{.ID}}' + "`t" + '{{.Names}}' + "`t" + '{{.State}}' + "`t" + 'S:{{.Status}}' + "`t" + '{{.Image}}' + "`t" + 'P:{{.Ports}}'
+    # docker: the command of kontop 1.3.3
+    $docker = Get-PsCommand 'docker'
+    Assert-Equal ("ps|-a|--format|$base" + "`t" + 'L:{{.Label `com.docker.compose.project`}}') ($docker -join '|') 'docker variant'
+    $podman = Get-PsCommand 'podman'
+    Assert-Equal ("ps|-a|--pod|--format|$base" + "`t" + 'L:{{index .Labels `com.docker.compose.project`}}' + "`t" + 'D:{{.PodName}}' + "`t" + 'I:{{.IsInfra}}') ($podman -join '|') 'podman variant'
+    Assert-True (-not (($docker + $podman) -join ' ').Contains('"')) 'ps formats have no double quote'
+    Assert-Equal "ps|-a|--format|$base" ((Get-PsCommand 'base') -join '|') 'base variant'
+    Assert-Equal 'podman,docker,base' ((Get-PsVariantOrder 'podman') -join ',') 'podman first for podman'
+    Assert-Equal 'podman,docker,base' ((Get-PsVariantOrder 'C:\bin\podman.exe') -join ',') 'podman first for a podman path'
+    Assert-Equal 'docker,podman,base' ((Get-PsVariantOrder 'docker') -join ',') 'docker first otherwise'
     Assert-Equal ('{{.ID}}' + "`t" + '{{.CPUPerc}}' + "`t" + '{{.MemPerc}}' + "`t" + '{{.MemUsage}}' + "`t" + '{{.PIDS}}' + "`t" + '{{.NetIO}}' + "`t" + '{{.BlockIO}}') (Get-StatsFormat 'PIDS') 'stats format'
     Assert-True ((Get-StatsFormat 'PIDs').Contains('{{.PIDs}}')) 'stats format PIDs'
 }
@@ -277,7 +284,7 @@ Add-Test 'ConvertTo-Snapshot active container with stats' {
     Assert-Equal "8080${arrow}80" $s[0].Ports 'Ports'
     Assert-Equal 'web:1.0' $s[0].Image 'Image'
     Assert-Equal '5m' $s[0].Uptime 'Uptime'
-    Assert-Equal 'shop' $s[0].Project 'Project'
+    Assert-Equal 'stack:shop' $s[0].Group 'Group'
 }
 
 Add-Test 'ConvertTo-Snapshot ignores stale stats of a stopped container' {
@@ -373,8 +380,8 @@ Add-Test 'ConvertTo-Snapshot without project label' {
     $without = New-PsLine @('b2', 'two', 'running', 'S:Up 1 second', 'img', 'P:')
     $s = @(ConvertTo-Snapshot @($with, $without) @())
     Assert-Equal 2 $s.Count 'rows'
-    Assert-Equal '-' $s[0].Project 'empty label'
-    Assert-Equal '-' $s[1].Project 'missing label field'
+    Assert-Equal '-' $s[0].Group 'empty label'
+    Assert-Equal '-' $s[1].Group 'missing label field'
     Assert-Equal '-' $s[1].Cpu 'no stats line'
 }
 
@@ -383,7 +390,7 @@ Add-Test 'ConvertTo-Snapshot sanitizes engine text' {
     $ps = @(New-PsLine @('a1', "we${esc}[31mb", 'running', 'S:Up 1 second', 'img', 'P:', "L:my proj${esc}"))
     $s = @(ConvertTo-Snapshot $ps @())
     Assert-Equal 'we[31mb' $s[0].Name 'escape removed from name'
-    Assert-Equal 'my_proj' $s[0].Project 'project alphabet'
+    Assert-Equal 'stack:my_proj' $s[0].Group 'project alphabet'
 }
 
 Add-Test 'ConvertTo-Snapshot skips blank lines and rows without id or name' {
@@ -418,7 +425,7 @@ Add-Test 'Update-Snapshot publishes snapshot, version and clears error' {
     Assert-Equal '1.0%' @($shared.Snapshot)[0].Cpu 'cpu from the last stats'
 }
 
-Add-Test 'Update-Snapshot falls back to the ps format without label' {
+Add-Test 'Update-Snapshot falls back to the ps format without label (base variant)' {
     $invoker = {
         param([string[]]$Arguments)
         $t = [string][char]9
@@ -430,19 +437,19 @@ Add-Test 'Update-Snapshot falls back to the ps format without label' {
     }
     $shared = @{}
     Update-Snapshot 'docker' $shared $invoker $false
-    Assert-Equal $false $shared.PsLabel 'PsLabel'
+    Assert-Equal 'base' $shared.PsVariant 'PsVariant'
     Assert-Equal 1 @($shared.Snapshot).Count 'rows'
-    Assert-Equal '-' @($shared.Snapshot)[0].Project 'project'
+    Assert-Equal '-' @($shared.Snapshot)[0].Group 'group'
 }
 
-Add-Test 'Update-Snapshot keeps the label when ps fails either way' {
+Add-Test 'Update-Snapshot keeps the variant unknown when every ps fails' {
     $invoker = {
         param([string[]]$Arguments)
         return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('daemon down'); Out = [string[]]@() }
     }
     $shared = @{}
     Update-Snapshot 'docker' $shared $invoker $false
-    Assert-Equal $true $shared.PsLabel 'PsLabel restored'
+    Assert-Equal '' $shared.PsVariant 'PsVariant still unknown'
     Assert-Equal 0 @($shared.Snapshot).Count 'rows'
 }
 
@@ -500,7 +507,7 @@ Add-Test 'Update-Snapshot remembers the fallbacks in the next round' {
     }.GetNewClosure()
     $shared = @{}
     Update-Snapshot 'docker' $shared $invoker $true
-    Assert-Equal 4 $log.Count 'calls in round 1 (ps+label, ps, stats+PIDS, stats)'
+    Assert-Equal 5 $log.Count 'calls in round 1 (ps+label docker, ps+label podman, ps, stats+PIDS, stats)'
     $log.Clear()
     Update-Snapshot 'docker' $shared $invoker $true
     Assert-Equal 'ps,stats' ($log -join ',') 'round 2 calls'
@@ -590,7 +597,8 @@ Add-Test 'Invoke-Engine reports success' {
 function New-Row([string]$Name, [string]$Id, [string]$State, [string]$Cpu, [string]$Project, [string]$Mem = '0%', [double]$MemUsed = 0) {
     [pscustomobject]@{
         Name = $Name; Id = $Id; State = $State; Health = '-'; Cpu = $Cpu; Mem = $Mem; MemUsage = '-'; MemUsed = $MemUsed
-        Pids = '-'; Net = '-'; Block = '-'; Ports = '-'; Image = 'img'; Uptime = '-'; Project = $Project
+        Pids = '-'; Net = '-'; Block = '-'; Ports = '-'; Image = 'img'; Uptime = '-'
+        Group = $(if ($Project -ceq '-') { '-' } else { "stack:$Project" }); Pod = '-'; Infra = $false
     }
 }
 
@@ -609,7 +617,7 @@ function Get-Keys($View) { return (@($View.Rows | ForEach-Object { $_.Key }) -jo
 
 Add-Test 'Get-ViewRows default: groups, active only, by name' {
     $v = Get-ViewRows (New-ViewSnapshot) '' $false $true 'name' $false
-    Assert-Equal '@G:blog,id4,@G:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'keys'
+    Assert-Equal '@G:stack:blog,id4,@G:stack:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'keys'
     $g = $v.Rows[0]
     Assert-Equal 'group' $g.Kind 'kind'
     Assert-Equal 2 $g.Total 'blog total'
@@ -621,7 +629,7 @@ Add-Test 'Get-ViewRows default: groups, active only, by name' {
 
 Add-Test 'Get-ViewRows ShowAll includes inactive, Group off has no group rows' {
     $v = Get-ViewRows (New-ViewSnapshot) '' $true $true 'name' $false
-    Assert-Equal '@G:blog,id4,id5,@G:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'all'
+    Assert-Equal '@G:stack:blog,id4,id5,@G:stack:shop,id3,id2,id1,@G:-,id6' (Get-Keys $v) 'all'
     $v = Get-ViewRows (New-ViewSnapshot) '' $true $false 'name' $false
     Assert-Equal 'id4,id5,id3,id2,id1,id6' (Get-Keys $v) 'flat'
     Assert-Equal 6 $v.NShown 'NShown'
@@ -653,7 +661,7 @@ Add-Test 'Get-ViewRows sorts when the functions are not global (.\kontop.ps1 cas
     $code = @'
 param($Path)
 function NewR($n, $i, $c, $p) {
-    [pscustomobject]@{ Name = $n; Id = $i; State = 'running'; Health = '-'; Cpu = $c; Mem = '0%'; MemUsage = '-'; Pids = '-'; Net = '-'; Block = '-'; Ports = '-'; Image = 'img'; Uptime = '-'; Project = $p }
+    [pscustomobject]@{ Name = $n; Id = $i; State = 'running'; Health = '-'; Cpu = $c; Mem = '0%'; MemUsage = '-'; Pids = '-'; Net = '-'; Block = '-'; Ports = '-'; Image = 'img'; Uptime = '-'; Group = "stack:$p"; Pod = '-'; Infra = $false }
 }
 # Dot-sourced into this script's scope, so the functions are script-scoped, not global.
 . $Path
@@ -669,8 +677,8 @@ foreach ($s in 'name', 'cpu') {
         $out = (@(& $exe -NoProfile -ExecutionPolicy Bypass -Command "& '$child' '$((Resolve-Path $script:KontopPath).Path)'" 2>&1) | ForEach-Object { "$_" }) -join ' | '
     }
     finally { Remove-Item $child -ErrorAction SilentlyContinue }
-    Assert-True ($out.Contains('name=@G:p1,x1,x3,@G:p2,x2')) "name sort: $out"
-    Assert-True ($out.Contains('cpu=@G:p1,x3,x1,@G:p2,x2')) "cpu sort: $out"
+    Assert-True ($out.Contains('name=@G:stack:p1,x1,x3,@G:stack:p2,x2')) "name sort: $out"
+    Assert-True ($out.Contains('cpu=@G:stack:p1,x3,x1,@G:stack:p2,x2')) "cpu sort: $out"
 }
 
 Add-Test 'Get-ViewRows sorts by used bytes for mem, and by name reversed' {
@@ -682,14 +690,14 @@ Add-Test 'Get-ViewRows sorts by used bytes for mem, and by name reversed' {
     $v = Get-ViewRows $snap '' $false $false 'mem' $true
     Assert-Equal 'x3,x1,x2' (Get-Keys $v) 'bytes asc'
     $v = Get-ViewRows $snap '' $false $true 'mem' $false
-    Assert-Equal '@G:p,x2,x1,x3' (Get-Keys $v) 'inside a group'
+    Assert-Equal '@G:stack:p,x2,x1,x3' (Get-Keys $v) 'inside a group'
     $v = Get-ViewRows $snap '' $false $false 'name' $true
     Assert-Equal 'x1,x3,x2' (Get-Keys $v) 'name desc'
 }
 
 Add-Test 'Get-ViewRows filter matches name or project, ignoring case' {
     $v = Get-ViewRows (New-ViewSnapshot) 'SHO' $false $true 'name' $false
-    Assert-Equal '@G:shop,id3,id2,id1' (Get-Keys $v) 'keys'
+    Assert-Equal '@G:stack:shop,id3,id2,id1' (Get-Keys $v) 'keys'
     Assert-Equal 3 $v.NShown 'NShown'
     Assert-Equal 6 $v.NTotal 'NTotal'
     Assert-Equal 3 $v.Rows[0].Total 'group total ignores filter'
@@ -722,7 +730,7 @@ Add-Test 'Get-ViewRows widths are clamped, group adds 2 to the name' {
 
 Add-Test 'Get-ViewRows hides a project with no active container' {
     $snap = @((New-Row 'a' 'x1' 'exited' '-' 'dead'), (New-Row 'b' 'x2' 'running' '-' 'live'))
-    Assert-Equal '@G:live,x2' (Get-Keys (Get-ViewRows $snap '' $false $true 'name' $false)) 'hidden'
+    Assert-Equal '@G:stack:live,x2' (Get-Keys (Get-ViewRows $snap '' $false $true 'name' $false)) 'hidden'
 }
 
 Add-Test 'Get-ViewRows keeps projects that differ only by case as separate groups' {
@@ -731,10 +739,10 @@ Add-Test 'Get-ViewRows keeps projects that differ only by case as separate group
     $v = Get-ViewRows $snap '' $true $true 'name' $false
     $groups = @($v.Rows | Where-Object { $_.Kind -eq 'group' })
     Assert-Equal 2 $groups.Count 'two headers'
-    Assert-Equal 'Shop,shop' (($groups | ForEach-Object { $_.Project }) -join ',') 'deterministic order'
+    Assert-Equal 'stack:Shop,stack:shop' (($groups | ForEach-Object { $_.Group }) -join ',') 'deterministic order'
     Assert-Equal '2,2' (($groups | ForEach-Object { $_.Total }) -join ',') 'totals'
     Assert-Equal '2,1' (($groups | ForEach-Object { $_.Active }) -join ',') 'active'
-    Assert-Equal '@G:Shop,x1,x4,@G:shop,x2,x3' (Get-Keys $v) 'keys'
+    Assert-Equal '@G:stack:Shop,x1,x4,@G:stack:shop,x2,x3' (Get-Keys $v) 'keys'
 }
 
 Add-Test 'Get-ViewRows ordering ignores the culture' {
@@ -780,9 +788,9 @@ Add-Test 'Select-ViewRow reselects the container after an empty view' {
 
 Add-Test 'Get-GroupIds uses the full snapshot' {
     $s = New-ViewSnapshot
-    Assert-Equal 'id4' ((Get-GroupIds $s 'blog' 'active') -join ',') 'active'
-    Assert-Equal 'id5' ((Get-GroupIds $s 'blog' 'inactive') -join ',') 'inactive'
-    Assert-Equal 'id4,id5' ((Get-GroupIds $s 'blog' 'all') -join ',') 'all'
+    Assert-Equal 'id4' ((Get-GroupIds $s 'stack:blog' 'active') -join ',') 'active'
+    Assert-Equal 'id5' ((Get-GroupIds $s 'stack:blog' 'inactive') -join ',') 'inactive'
+    Assert-Equal 'id4,id5' ((Get-GroupIds $s 'stack:blog' 'all') -join ',') 'all'
     Assert-Equal 0 @(Get-GroupIds $s 'nope' 'all').Count 'none'
 }
 
@@ -1499,7 +1507,7 @@ function Get-ExpectedHelp([string]$Self) {
         '  --version   print the version and check for a newer release',
         '  --help, -h  show this help',
         '',
-        'Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem',
+        'Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem  KONTOP_INFRA=show|hide',
         "Inside $Self press ? to see the keys."
     )
 }
@@ -1675,13 +1683,13 @@ Add-Test 'Get-HelpLines lists the keys with the viewer instead of less' {
 
 function New-ActionSnapshot {
     return @(
-        [pscustomobject]@{ Name = 'web'; Id = 'id1'; State = 'running'; Project = '-' }
-        [pscustomobject]@{ Name = 'old'; Id = 'id2'; State = 'exited'; Project = '-' }
-        [pscustomobject]@{ Name = 'frozen'; Id = 'id3'; State = 'paused'; Project = '-' }
-        [pscustomobject]@{ Name = 'blog-app'; Id = 'id4'; State = 'running'; Project = 'blog' }
-        [pscustomobject]@{ Name = 'blog-db'; Id = 'id5'; State = 'exited'; Project = 'blog' }
-        [pscustomobject]@{ Name = 'shop-app'; Id = 'id6'; State = 'exited'; Project = 'shop' }
-        [pscustomobject]@{ Name = 'shop-db'; Id = 'id7'; State = 'exited'; Project = 'shop' }
+        [pscustomobject]@{ Name = 'web'; Id = 'id1'; State = 'running'; Group = '-' }
+        [pscustomobject]@{ Name = 'old'; Id = 'id2'; State = 'exited'; Group = '-' }
+        [pscustomobject]@{ Name = 'frozen'; Id = 'id3'; State = 'paused'; Group = '-' }
+        [pscustomobject]@{ Name = 'blog-app'; Id = 'id4'; State = 'running'; Group = 'stack:blog' }
+        [pscustomobject]@{ Name = 'blog-db'; Id = 'id5'; State = 'exited'; Group = 'stack:blog' }
+        [pscustomobject]@{ Name = 'shop-app'; Id = 'id6'; State = 'exited'; Group = 'stack:shop' }
+        [pscustomobject]@{ Name = 'shop-db'; Id = 'id7'; State = 'exited'; Group = 'stack:shop' }
     )
 }
 
@@ -1691,7 +1699,8 @@ function New-ActionRow([string]$Name) {
 }
 
 function New-GroupActionRow([string]$Project) {
-    return [pscustomobject]@{ Kind = 'group'; Key = "@G:$Project"; Project = $Project; Total = 2; Active = 1 }
+    $g = $(if ($Project -ceq '-') { '-' } else { "stack:$Project" })
+    return [pscustomobject]@{ Kind = 'group'; Key = "@G:$g"; Group = $g; Pods = ''; Total = 2; Active = 1 }
 }
 
 Add-Test 'Get-ActionPlan stops a running container and starts an exited one' {
@@ -1737,9 +1746,9 @@ Add-Test 'Get-ActionPlan restart' {
     Assert-Equal 'restart,id6,id7' ($p.Arguments -join ',') 'all stopped args'
     # paused and restarting are active, not stopped
     $live = @(
-        [pscustomobject]@{ Name = 'live-app'; Id = 'l1'; State = 'running'; Project = 'live' }
-        [pscustomobject]@{ Name = 'live-cache'; Id = 'l2'; State = 'paused'; Project = 'live' }
-        [pscustomobject]@{ Name = 'live-job'; Id = 'l3'; State = 'restarting'; Project = 'live' }
+        [pscustomobject]@{ Name = 'live-app'; Id = 'l1'; State = 'running'; Group = 'stack:live' }
+        [pscustomobject]@{ Name = 'live-cache'; Id = 'l2'; State = 'paused'; Group = 'stack:live' }
+        [pscustomobject]@{ Name = 'live-job'; Id = 'l3'; State = 'restarting'; Group = 'stack:live' }
     )
     $p = Get-ActionPlan 'restart' (New-GroupActionRow 'live') $live
     Assert-Equal "Restart stack 'live' (3 containers)?" ($p.Prompts -join '|') 'no stopped: prompt unchanged'
@@ -2314,6 +2323,203 @@ Add-Test 'Stop-LineProcess twice does not throw' {
     $h = Start-LineProcess 'cmd.exe' @('/c', 'echo', 'x')
     Stop-LineProcess $h
     Stop-LineProcess $h
+}
+
+# ---------------- PODS (issue #45) ----------------
+
+# ps lines of a podman with: pod web (nginx, php, infra), pod pod_shop (shop-app and
+# shop-db, label shop), blog-app with only the label, alone in no group, and a pod
+# 'bare' with only its infra. Fields: ID Names State S: Image P: L: D: I:
+function New-PodmanLines([bool]$WithPod = $true) {
+    $t = [string][char]9
+    $rows = @(
+        @('n1', 'nginx', 'running', '', 'false', 'web'), @('p1', 'php', 'running', '', 'false', 'web'),
+        @('w0', 'web-infra', 'running', '', 'true', 'web'), @('s1', 'shop-app', 'running', 'shop', 'false', 'pod_shop'),
+        @('s2', 'shop-db', 'exited', 'shop', 'false', 'pod_shop'), @('b1', 'blog-app', 'running', 'blog', 'false', ''),
+        @('a1', 'alone', 'running', '', 'false', ''), @('x0', 'bare-infra', 'running', '', 'true', 'bare'))
+    foreach ($r in $rows) {
+        $pod = $r[5]
+        if (-not $WithPod) { $pod = '' }
+        (@($r[0], $r[1], $r[2], 'S:Up 1 hour', 'img', 'P:', "L:$($r[3])", "D:$pod", "I:$($r[4])") -join $t)
+    }
+}
+
+# A fake podman (rejects {{.Label}}, like podman 4.9) and a fake docker (rejects --pod,
+# index .Labels and IsInfra). Log is the list of the ps calls.
+function New-FakeEngine([ValidateSet('podman', 'docker')][string]$Kind, [System.Collections.Generic.List[string]]$Log) {
+    if ($Kind -eq 'podman') {
+        return {
+            param([string[]]$Arguments)
+            $a = $Arguments -join ' '
+            if ($Arguments[0] -eq 'ps') {
+                $Log.Add($a)
+                if ($a.Contains('{{.Label ')) { return [pscustomobject]@{ ExitCode = 125; Err = [string[]]@('cannot evaluate field Label'); Out = [string[]]@() } }
+                return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@(New-PodmanLines ($Arguments -contains '--pod')) }
+            }
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@() }
+        }.GetNewClosure()
+    }
+    return {
+        param([string[]]$Arguments)
+        $a = $Arguments -join ' '
+        $t = [string][char]9
+        if ($Arguments[0] -eq 'ps') {
+            $Log.Add($a)
+            if ($Arguments -contains '--pod' -or $a.Contains('IsInfra') -or $a.Contains('index .Labels')) {
+                return [pscustomobject]@{ ExitCode = 125; Err = [string[]]@('unknown flag: --pod'); Out = [string[]]@() }
+            }
+            return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@((@('s1', 'shop-app', 'running', 'S:Up', 'img', 'P:', 'L:shop') -join $t), (@('a1', 'alone', 'running', 'S:Up', 'img', 'P:', 'L:') -join $t)) }
+        }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@() }
+    }.GetNewClosure()
+}
+
+function Get-RowOf([object[]]$Snapshot, [string]$Name) { return @($Snapshot | Where-Object { $_.Name -ceq $Name })[0] }
+function Get-GroupKeys($View) { return (@($View.Rows | Where-Object { $_.Kind -eq 'group' } | ForEach-Object { $_.Group }) -join ',') }
+function Get-GroupRow($View, [string]$Group) { return @($View.Rows | Where-Object { $_.Kind -eq 'group' -and $_.Group -ceq $Group })[0] }
+
+Add-Test 'Update-Snapshot picks the ps variant each engine accepts' {
+    $log = New-Object System.Collections.Generic.List[string]
+    $shared = @{}
+    Update-Snapshot 'docker' $shared (New-FakeEngine 'docker' $log) $false
+    Assert-Equal 'docker' $shared.PsVariant 'docker variant'
+    Assert-False $log[0].Contains('--pod') 'docker: first call without --pod'
+    Assert-Equal 'stack:shop' (Get-RowOf $shared.Snapshot 'shop-app').Group 'docker group'
+    Assert-Equal '-' (Get-RowOf $shared.Snapshot 'shop-app').Pod 'docker: no pod'
+
+    $log.Clear(); $shared = @{}
+    Update-Snapshot 'podman' $shared (New-FakeEngine 'podman' $log) $false
+    Assert-Equal 'podman' $shared.PsVariant 'podman variant'
+    Assert-True $log[0].Contains('--pod') 'podman: asked with --pod first'
+    $log.Clear(); $shared = @{}
+    Update-Snapshot 'mypodman-alias' $shared (New-FakeEngine 'podman' $log) $false
+    Assert-Equal 'podman' $shared.PsVariant 'another name: podman variant after the docker one'
+    Assert-False $log[0].Contains('--pod') 'another name: docker variant first'
+}
+
+Add-Test 'Update-Snapshot does not change variant on a passing failure' {
+    $shared = @{ PsVariant = 'podman' }
+    # fails with --pod, would work without: a passing failure must not downgrade
+    $flaky = {
+        param([string[]]$Arguments)
+        $t = [string][char]9
+        if ($Arguments -contains '--pod') { return [pscustomobject]@{ ExitCode = 1; Err = [string[]]@('busy'); Out = [string[]]@() } }
+        return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@((@('a1', 'alone', 'running', 'S:Up', 'img', 'P:') -join $t)) }
+    }
+    Update-Snapshot 'podman' $shared $flaky $false
+    Assert-Equal 'podman' $shared.PsVariant 'variant kept'
+}
+
+Add-Test 'ConvertTo-Snapshot groups by project first, then by pod, and marks the infra' {
+    $s = @(ConvertTo-Snapshot @(New-PodmanLines) @())
+    Assert-Equal 'stack:shop|pod_shop|False' ((Get-RowOf $s 'shop-app') | ForEach-Object { "$($_.Group)|$($_.Pod)|$($_.Infra)" }) 'project wins'
+    Assert-Equal 'pod:web|web|False' ((Get-RowOf $s 'nginx') | ForEach-Object { "$($_.Group)|$($_.Pod)|$($_.Infra)" }) 'pod group'
+    Assert-Equal 'stack:blog|-' ((Get-RowOf $s 'blog-app') | ForEach-Object { "$($_.Group)|$($_.Pod)" }) 'label only'
+    Assert-Equal '-|-' ((Get-RowOf $s 'alone') | ForEach-Object { "$($_.Group)|$($_.Pod)" }) 'no group'
+    Assert-Equal 'pod:web|True' ((Get-RowOf $s 'web-infra') | ForEach-Object { "$($_.Group)|$($_.Infra)" }) 'infra flag'
+    Assert-Equal 'pod:bare' (Get-RowOf $s 'bare-infra').Group 'infra alone: its pod'
+}
+
+Add-Test 'ConvertTo-Snapshot puts the infra of a project pod in the project' {
+    $t = [string][char]9
+    $ps = @((@('s1', 'shop-app', 'running', 'S:Up', 'img', 'P:', 'L:shop', 'D:pod_shop', 'I:false') -join $t),
+        (@('s0', 'shop-infra', 'running', 'S:Up', 'img', 'P:', 'L:', 'D:pod_shop', 'I:true') -join $t))
+    Assert-Equal 'stack:shop' (Get-RowOf @(ConvertTo-Snapshot $ps @()) 'shop-infra').Group 'infra in the project'
+}
+
+Add-Test 'ConvertTo-Snapshot filters the pod name' {
+    $t = [string][char]9
+    $esc = [string][char]27
+    $ps = @((@('z1', 'zed', 'running', 'S:Up', 'img', 'P:', 'L:', "D:a b$esc[2J", 'I:false') -join $t))
+    $r = Get-RowOf @(ConvertTo-Snapshot $ps @()) 'zed'
+    Assert-Equal 'pod:a_b_2J|a_b_2J' "$($r.Group)|$($r.Pod)" 'safe pod name'
+}
+
+Add-Test 'Get-ViewRows: pod groups, the pod on a project row, the infra hidden or shown' {
+    $s = @(ConvertTo-Snapshot @(New-PodmanLines) @())
+    $v = Get-ViewRows $s '' $true $true 'name' $false
+    Assert-Equal 'stack:blog,stack:shop,pod:web,-' (Get-GroupKeys $v) 'order by name, no group last'
+    Assert-False ((Get-Keys $v).Contains('w0')) 'infra hidden'
+    Assert-False ((Get-GroupKeys $v).Contains('pod:bare')) 'infra-only pod hidden'
+    Assert-Equal '2/2|' ((Get-GroupRow $v 'pod:web') | ForEach-Object { "$($_.Active)/$($_.Total)|$($_.Pods)" }) 'pod row'
+    Assert-Equal '1/2|pod pod_shop' ((Get-GroupRow $v 'stack:shop') | ForEach-Object { "$($_.Active)/$($_.Total)|$($_.Pods)" }) 'project row names its pod'
+    Assert-Equal '' (Get-GroupRow $v 'stack:blog').Pods 'project without pod'
+    $v = Get-ViewRows $s '' $true $true 'name' $false $true
+    Assert-True ((Get-Keys $v).Contains('w0')) 'infra shown'
+    Assert-Equal '3/3' ((Get-GroupRow $v 'pod:web') | ForEach-Object { "$($_.Active)/$($_.Total)" }) 'infra counted'
+    Assert-True ((Get-GroupKeys $v).Contains('pod:bare')) 'infra-only pod shown'
+}
+
+Add-Test 'Get-ViewRows: same name for a project and a pod, two pods, partly in a pod' {
+    $t = [string][char]9
+    $line = { param($id, $n, $l, $d) (@($id, $n, 'running', 'S:Up', 'img', 'P:', "L:$l", "D:$d", 'I:false') -join $t) }
+    $s = @(ConvertTo-Snapshot @((& $line 'a1' 'one' 'web' ''), (& $line 'b1' 'two' '' 'web')) @())
+    Assert-Equal 'stack:web,pod:web' (Get-GroupKeys (Get-ViewRows $s '' $true $true 'name' $false)) 'two groups, stack first'
+    $s = @(ConvertTo-Snapshot @((& $line 'a1' 'b-one' 'blog' 'p1'), (& $line 'a2' 'b-two' 'blog' 'p2'),
+            (& $line 'c1' 'c-one' 'cms' 'pod_cms'), (& $line 'c2' 'c-two' 'cms' '')) @())
+    $v = Get-ViewRows $s '' $true $true 'name' $false
+    Assert-Equal '2 pods' (Get-GroupRow $v 'stack:blog').Pods 'two pods'
+    Assert-Equal 'pod pod_cms' (Get-GroupRow $v 'stack:cms').Pods 'partly in a pod'
+}
+
+Add-Test 'New-Frame draws pod rows and cuts the pod name first' {
+    $g = $script:Sym.Group
+    $s = @(ConvertTo-Snapshot @(New-PodmanLines) @())
+    $S = New-FrameState (Get-ViewRows $s '' $true $true 'name' $false)
+    $text = (@(New-Frame $S 120 30) | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True ($text.Contains(" $g pod web  (2/2 active)")) 'pod row'
+    Assert-True ($text.Contains(" $g shop  pod pod_shop  (1/2 active)")) 'project row with its pod'
+    Assert-True ($text.Contains(" $g blog  (1/1 active)")) 'project row without pod'
+    $t = [string][char]9
+    $ps = @((@('a1', 'app', 'running', 'S:Up', 'img', 'P:', 'L:shop', 'D:pod_a_very_long_pod_name_for_a_narrow_window', 'I:false') -join $t))
+    $S = New-FrameState (Get-ViewRows @(ConvertTo-Snapshot $ps @()) '' $true $true 'name' $false)
+    $row = @(@(New-Frame $S 40 20) | ForEach-Object { Remove-Escape $_ } | Where-Object { $_.Contains(" $g shop") })[0]
+    Assert-True ($row.Contains('(1/1 active)')) "count kept <$row>"
+    Assert-True ($row.Contains(" $g shop  pod pod_a")) "pod cut, name kept <$row>"
+}
+
+Add-Test 'Get-ActionPlan on a pod row: pod texts, never the infra' {
+    $s = @(ConvertTo-Snapshot @(New-PodmanLines) @())
+    $row = [pscustomobject]@{ Kind = 'group'; Key = '@G:pod:web'; Group = 'pod:web'; Pods = ''; Total = 2; Active = 2 }
+    $p = Get-ActionPlan 'restart' $row $s 'podman'
+    Assert-Equal "Restart pod 'web' (2 containers)?" ($p.Prompts -join '|') 'restart prompt'
+    Assert-Equal 'restart n1 p1' ($p.Arguments -join ' ') 'restart ids, no infra'
+    Assert-Equal 'restart pod web' $p.Description 'description'
+    $p = Get-ActionPlan 'startstop' $row $s 'podman'
+    Assert-Equal "Stop pod 'web' (2 active containers)?" ($p.Prompts -join '|') 'stop prompt'
+    Assert-Equal 'stop n1 p1' ($p.Arguments -join ' ') 'stop ids, no infra'
+    $none = [pscustomobject]@{ Kind = 'group'; Key = '@G:-'; Group = '-'; Pods = ''; Total = 1; Active = 1 }
+    Assert-Equal 'restart: these containers do not belong to a compose project or a pod' (Get-ActionPlan 'restart' $none $s 'podman').Message 'podman message'
+    Assert-Equal 'restart: these containers do not belong to a compose project' (Get-ActionPlan 'restart' $none $s 'docker').Message 'docker message unchanged'
+}
+
+Add-Test 'Key I shows the infra with podman only; the status line says [infra]' {
+    $S = New-FrameState (Get-ViewRows @() '' $true $true 'name' $false)
+    $S.PsVariant = 'docker'; $S.ShowInfra = $false; $S.NeedView = $false
+    [void](Invoke-KeyCommand $S (New-CharKey 'I'))
+    Assert-False $S.ShowInfra 'docker: unchanged'
+    Assert-Equal 'no infra containers: they exist only in podman pods' $S.Msg 'docker message'
+    $S.PsVariant = 'podman'; $S.Msg = ''
+    [void](Invoke-KeyCommand $S (New-CharKey 'I'))
+    Assert-True $S.ShowInfra 'podman: shown'
+    Assert-True $S.NeedView 'view rebuilt'
+    $text = (@(New-Frame $S 120 20) | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True ($text.Contains('[infra]')) 'status line'
+    $S.ShowInfra = $false
+    $text = (@(New-Frame $S 120 20) | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-False ($text.Contains('[infra]')) 'status line without infra'
+}
+
+Add-Test 'Resolve-InfraSetting and the help mention KONTOP_INFRA' {
+    Assert-False (Resolve-InfraSetting '') 'empty'
+    Assert-False (Resolve-InfraSetting 'hide') 'hide'
+    Assert-True (Resolve-InfraSetting 'SHOW') 'show, any case'
+    $why = ''
+    try { [void](Resolve-InfraSetting 'bogus') } catch { $why = $_.Exception.Message }
+    Assert-Equal "Error: invalid KONTOP_INFRA='bogus' (allowed values: show, hide)." $why 'error'
+    $help = (@(Get-HelpLines 'kontop') | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-True ($help.Contains('   I               show / hide the infra containers of podman pods')) 'key I'
+    Assert-True ($help.Contains('KONTOP_INFRA=show|hide')) 'variable'
 }
 
 # ---------------- RUNNER ----------------
