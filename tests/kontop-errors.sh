@@ -19,6 +19,12 @@ check engine-text "Error: 'nope[2J' not found in PATH." "$(cat "$w/e2")"
 KONTOP_SORT=bogus "$BASH" "$w/kontop" < /dev/null > /dev/null 2> "$w/e4"
 check sort-plain "Error: invalid KONTOP_SORT='bogus' (allowed values: name, cpu, mem)." "$(cat "$w/e4")"
 
+KONTOP_INFRA=bogus "$BASH" "$w/kontop" < /dev/null > /dev/null 2> "$w/e5"; code=$?
+check infra-env-exit 1 "$code"
+check infra-env-text "Error: invalid KONTOP_INFRA='bogus' (allowed values: show, hide)." "$(cat "$w/e5")"
+KONTOP_INFRA=$'x\e]0;X\a\e[2J' "$BASH" "$w/kontop" < /dev/null > /dev/null 2> "$w/e6"
+check infra-env-clean clean "$(clean "$w/e6")"
+
 if ! have_pty; then
   echo "SKIP ps-error-*, inspect-*: no script(1) to make a terminal"
   finish

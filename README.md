@@ -35,7 +35,8 @@ binary to download and install, or needs a language runtime. This one is a
 - Why a container stopped: its exit code, or `oom-killed` when it ran out of
   memory.
 - Filter by container or project name as you type.
-- Group containers by compose project and start, stop or restart a whole stack.
+- Group containers by compose project (or podman pod) and start, stop or
+  restart a whole stack or pod.
 - Start, stop, restart, pause, kill and remove containers, each with a
   confirmation prompt.
 - Live logs, logs in `less` (scroll and search), `inspect`, and a shell inside
@@ -93,6 +94,7 @@ script with `sudo` to see root's containers.
 |---|---|
 | `CONTAINER_ENGINE` | Engine to use, regardless of the script name (e.g. `CONTAINER_ENGINE=podman kontop`). |
 | `KONTOP_SORT` | Initial sort key: `name` (default), `cpu` or `mem` (memory used). |
+| `KONTOP_INFRA` | Infra containers of podman pods at startup: `hide` (default) or `show`. |
 
 ### Keys
 
@@ -102,9 +104,10 @@ script with `sudo` to see root's containers.
 | `PgUp` `PgDn` | Page up / down |
 | `g` `G` / `Home` `End` | Top / bottom of the list |
 | `c` `m` `n` | Sort by CPU / memory used / name; press the same key again to reverse |
-| `/` | Filter by name or project (`Enter` applies, `ESC` cancels or clears) |
+| `/` | Filter by name, project or pod (`Enter` applies, `ESC` cancels or clears) |
 | `a` | Show / hide stopped containers |
-| `t` | Group by compose project |
+| `t` | Group by compose project or pod |
+| `I` | Show / hide the infra containers of podman pods |
 | `l` | Live logs (`q` or `ESC` to go back) |
 | `L` | Logs in `less`, to scroll and search (`q` to go back) |
 | `s` | Shell in the container (bash if available, otherwise sh) |
@@ -121,18 +124,33 @@ Every action that changes a container asks for confirmation first.
 
 ### Defaults
 
-At startup the list is grouped by compose project, shows only the active
+At startup the list is grouped by compose project or pod, shows only the active
 containers and is sorted by name. Press `t` and `a` to change the first two.
 While stopped containers are hidden, a project with no active container is not
 listed: press `a` to see it.
 
 ### Groups
 
-Containers are grouped by the `com.docker.compose.project` label. On a group
-row, `S` starts or stops and `r` restarts every container of the project,
-including the stopped ones (the confirmation says how many). The
-commands are sent straight to the engine, so the `depends_on` order of the
-compose file is **not** honoured.
+Containers are grouped by the `com.docker.compose.project` label. With podman,
+containers without that label are grouped by pod, and a project row also names
+the pod its containers run in:
+
+```
+ ▾ shop  pod pod_shop  (2/3 active)     a project whose containers share a pod
+ ▾ blog  (1/1 active)                   a project outside any pod
+ ▾ pod web  (2/2 active)                a pod with no compose project
+```
+
+podman-compose puts a project in a pod only with `--in-pod 1`.
+
+The infra container podman adds to a pod is hidden; press `I` (or start with
+`KONTOP_INFRA=show`) to see it in the group of its pod.
+
+On a group row, `S` starts or stops and `r` restarts every container of the
+group, including the stopped ones (the confirmation says how many), but never
+the infra container, which podman runs with the pod. The commands are sent
+straight to the engine, so the `depends_on` order of the compose file is
+**not** honoured.
 
 ### Columns
 
