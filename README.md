@@ -104,7 +104,7 @@ script with `sudo` to see root's containers.
 | `PgUp` `PgDn` | Page up / down |
 | `g` `G` / `Home` `End` | Top / bottom of the list |
 | `c` `m` `n` | Sort by CPU / memory used / name; press the same key again to reverse |
-| `/` | Filter by name or project (`Enter` applies, `ESC` cancels or clears) |
+| `/` | Filter by name, project or pod (`Enter` applies, `ESC` cancels or clears) |
 | `a` | Show / hide stopped containers |
 | `t` | Group by compose project or pod |
 | `I` | Show / hide the infra containers of podman pods |

@@ -112,15 +112,30 @@ flaky() {
 ENGINE=flaky; PS_VARIANT=podman; snap
 check variant-not-downgraded podman "$PS_VARIANT"
 
-# The refresher runs in a background subshell: a variant it finds stays there.
-# The main shell (key I, messages) must find it itself, before the refresher.
-ENGINE=fake_podman; PS_VARIANT=""
-( snap ) 
-check variant-not-from-subshell "" "$PS_VARIANT"
-probe_ps
-check probe-in-main-shell podman "$PS_VARIANT"
-order=$(tr -d '\r' < "$here/kontop" | grep -n -x -e 'probe_ps' -e 'start_refresher' | cut -d: -f2 | tr '\n' ' ')
-check probe-before-refresher 'probe_ps start_refresher ' "$order"
+# podman runs a template only on the rows: with no container it accepts the
+# docker one too. The variant is kept only once ps lists something.
+EMPTY=1
+lazy_podman() {
+  echo "$*" >> "$CALLS"
+  (( EMPTY )) && return 0
+  fake_podman "$@" > /dev/null; fake_podman "$@"
+}
+ENGINE=lazy_podman; PS_VARIANT=""; snap
+check variant-not-fixed-on-empty "" "$PS_VARIANT"
+EMPTY=0; snap
+check variant-after-first-container podman "$PS_VARIANT"
+check rows-after-first-container "0 web pod:web" "$(gof nginx)"
+
+# The refresher is a background subshell: the main shell learns the variant
+# from the file written next to the snapshot.
+ENGINE=fake_podman; PS_VARIANT=""; SNAP=$TMP/vsnap; VARIANT_WRITTEN=""
+( write_snapshot )
+check variant-file podman "$(cat "$TMP/vsnap.variant")"
+check variant-not-in-main-yet "" "$PS_VARIANT"
+update_stats
+check variant-read-by-main podman "$PS_VARIANT"
+printf 'bogus\n' > "$TMP/vsnap.variant"; PS_VARIANT=""; update_stats
+check variant-file-checked "" "$PS_VARIANT"
 
 # names from outside are filtered
 weird() {
@@ -159,6 +174,29 @@ shopinfra() {
 }
 ENGINE=shopinfra; PS_VARIANT=podman; snap
 check infra-in-project-group "1 pod_shop stack:shop" "$(gof shop-infra)"
+# a pod whose containers are in two groups: the infra goes to the first by
+# name, case ignored (as PowerShell sorts the groups)
+mixinfra() {
+  case "$1" in
+    ps) printf '%s\n' "w1${T}w-app${T}running${T}S:Up${T}img${T}P:${T}L:Web${T}D:mix${T}I:false" \
+                      "a1${T}a-app${T}running${T}S:Up${T}img${T}P:${T}L:api${T}D:mix${T}I:false" \
+                      "m0${T}mix-infra${T}running${T}S:Up${T}img${T}P:${T}L:${T}D:mix${T}I:true" ;;
+  esac
+}
+ENGINE=mixinfra; PS_VARIANT=podman; snap
+check infra-first-by-name "1 mix stack:api" "$(gof mix-infra)"
+# the meters leave a hidden infra out, as PowerShell does
+cpuinfra() {
+  case "$1" in
+    ps) printf '%s\n' "n1${T}nginx${T}running${T}S:Up${T}img${T}P:${T}L:${T}D:web${T}I:false" \
+                      "w0${T}web-infra${T}running${T}S:Up${T}img${T}P:${T}L:${T}D:web${T}I:true" ;;
+  esac
+}
+ENGINE=cpuinfra; PS_VARIANT=podman; STATS_OUT="${NL}n1${T}10.00%${T}1.00%${T}1MiB / 1GiB${T}1${T}-${T}-${NL}w0${T}40.00%${T}2.00%${T}1MiB / 1GiB${T}1${T}-${T}-${NL}"
+emit_snapshot > "$TMP/snap"; CORES=1; MEM_TOTAL=0
+SHOW_INFRA=0; update_stats; check cpu-without-hidden-infra 10.0 "$CPU_PCT"
+SHOW_INFRA=1; update_stats; check cpu-with-shown-infra 50.0 "$CPU_PCT"
+SHOW_INFRA=0; CORES=4
 ENGINE=fake_podman; PS_VARIANT=""; snap
 
 # a project and a pod with the same name stay two groups
@@ -170,6 +208,19 @@ same() {
 }
 ENGINE=same; PS_VARIANT=podman; snap; update_stats
 check same-name-two-groups "stack:web pod:web " "$(groups)"
+# the container names do not decide the order: the stack still comes first
+same2() {
+  case "$1" in
+    ps) printf '%s\n' "a1${T}two${T}running${T}S:Up${T}img${T}P:${T}L:web${T}D:${T}I:false" \
+                      "b1${T}one${T}running${T}S:Up${T}img${T}P:${T}L:${T}D:web${T}I:false" ;;
+  esac
+}
+ENGINE=same2; PS_VARIANT=podman; snap; update_stats
+check same-name-stack-first "stack:web pod:web " "$(groups)"
+# the filter matches the group name, not its kind
+FILTER=sta; update_stats; check filter-not-kind "" "$(groups)"
+FILTER=web; update_stats; check filter-group-name "stack:web pod:web " "$(groups)"
+FILTER=""
 ENGINE=fake_podman; PS_VARIANT=""; snap; update_stats
 
 # a project with containers in two pods, and one partly outside any pod
@@ -225,6 +276,11 @@ done
 SHOW_INFRA=0; update_stats
 select_group stack:shop; action_restart
 check restart-stack-prompt "Restart stack 'shop' (2 containers, 1 stopped)?" "$prompt"
+# the infra of a project's pod, shown, is in the stack: S and r leave it out
+ENGINE=shopinfra; PS_VARIANT=podman; snap; SHOW_INFRA=1; update_stats
+select_group stack:shop; action_restart
+check stack-actions-skip-infra "restart s1" "$args"
+ENGINE=fake_podman; PS_VARIANT=""; snap; SHOW_INFRA=0; update_stats
 select_group -; MSG=""; action_restart
 check no-group-message "restart: these containers do not belong to a compose project or a pod" "$MSG"
 select_group -; MSG=""; action_startstop
@@ -238,6 +294,10 @@ SHOW_INFRA=0; s=$(status_of); has status-line-found "Containers:" "$s"
 toggle_infra; check infra-key-on 1 "$SHOW_INFRA"
 s=$(status_of); has infra-status-on "[infra]" "$s"
 toggle_infra; check infra-key-off 0 "$SHOW_INFRA"
+# docker with KONTOP_INFRA=show: no [infra], the screen stays as before
+PS_VARIANT=docker; SHOW_INFRA=1; s=$(status_of)
+[[ "$s" != *"[infra]"* ]] && check infra-status-docker ok ok || check infra-status-docker absent "$s"
+PS_VARIANT=podman; SHOW_INFRA=0
 PS_VARIANT=docker; MSG=""; toggle_infra
 check infra-key-docker "0 no infra containers: they exist only in podman pods" "$SHOW_INFRA $MSG"
 h=$(show_help < /dev/null 2> /dev/null | plain)

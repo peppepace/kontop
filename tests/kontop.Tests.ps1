@@ -2397,6 +2397,25 @@ Add-Test 'Update-Snapshot picks the ps variant each engine accepts' {
     Assert-False $log[0].Contains('--pod') 'another name: docker variant first'
 }
 
+Add-Test 'Update-Snapshot keeps no variant while ps lists nothing' {
+    # podman runs a template only on the rows: with no container it accepts the docker one
+    $state = @{ Empty = $true }
+    $log = New-Object System.Collections.Generic.List[string]
+    $podman = New-FakeEngine 'podman' $log
+    $lazy = {
+        param([string[]]$Arguments)
+        if ($state.Empty) { return [pscustomobject]@{ ExitCode = 0; Err = [string[]]@(); Out = [string[]]@() } }
+        return & $podman $Arguments
+    }.GetNewClosure()
+    $shared = @{}
+    Update-Snapshot 'docker' $shared $lazy $false
+    Assert-Equal '' $shared.PsVariant 'not kept on an empty list'
+    $state.Empty = $false
+    Update-Snapshot 'docker' $shared $lazy $false
+    Assert-Equal 'podman' $shared.PsVariant 'podman at the first container'
+    Assert-Equal 'pod:web' (Get-RowOf $shared.Snapshot 'nginx').Group 'rows grouped'
+}
+
 Add-Test 'Update-Snapshot does not change variant on a passing failure' {
     $shared = @{ PsVariant = 'podman' }
     # fails with --pod, would work without: a passing failure must not downgrade
@@ -2427,6 +2446,14 @@ Add-Test 'ConvertTo-Snapshot puts the infra of a project pod in the project' {
     Assert-Equal 'stack:shop' (Get-RowOf @(ConvertTo-Snapshot $ps @()) 'shop-infra').Group 'infra in the project'
 }
 
+Add-Test 'ConvertTo-Snapshot puts the infra in the first group by name, case ignored' {
+    $t = [string][char]9
+    $ps = @((@('w1', 'w-app', 'running', 'S:Up', 'img', 'P:', 'L:Web', 'D:mix', 'I:false') -join $t),
+        (@('a1', 'a-app', 'running', 'S:Up', 'img', 'P:', 'L:api', 'D:mix', 'I:false') -join $t),
+        (@('m0', 'mix-infra', 'running', 'S:Up', 'img', 'P:', 'L:', 'D:mix', 'I:true') -join $t))
+    Assert-Equal 'stack:api' (Get-RowOf @(ConvertTo-Snapshot $ps @()) 'mix-infra').Group 'first by name'
+}
+
 Add-Test 'ConvertTo-Snapshot filters the pod name' {
     $t = [string][char]9
     $esc = [string][char]27
@@ -2455,6 +2482,12 @@ Add-Test 'Get-ViewRows: same name for a project and a pod, two pods, partly in a
     $line = { param($id, $n, $l, $d) (@($id, $n, 'running', 'S:Up', 'img', 'P:', "L:$l", "D:$d", 'I:false') -join $t) }
     $s = @(ConvertTo-Snapshot @((& $line 'a1' 'one' 'web' ''), (& $line 'b1' 'two' '' 'web')) @())
     Assert-Equal 'stack:web,pod:web' (Get-GroupKeys (Get-ViewRows $s '' $true $true 'name' $false)) 'two groups, stack first'
+    # the container names do not decide the order
+    $s = @(ConvertTo-Snapshot @((& $line 'a1' 'two' 'web' ''), (& $line 'b1' 'one' '' 'web')) @())
+    Assert-Equal 'stack:web,pod:web' (Get-GroupKeys (Get-ViewRows $s '' $true $true 'name' $false)) 'stack first, whatever the names'
+    # the filter matches the group name, not its kind
+    Assert-Equal '' (Get-GroupKeys (Get-ViewRows $s 'sta' $true $true 'name' $false)) 'filter not on the kind'
+    Assert-Equal 'stack:web,pod:web' (Get-GroupKeys (Get-ViewRows $s 'web' $true $true 'name' $false)) 'filter on the group name'
     $s = @(ConvertTo-Snapshot @((& $line 'a1' 'b-one' 'blog' 'p1'), (& $line 'a2' 'b-two' 'blog' 'p2'),
             (& $line 'c1' 'c-one' 'cms' 'pod_cms'), (& $line 'c2' 'c-two' 'cms' '')) @())
     $v = Get-ViewRows $s '' $true $true 'name' $false
@@ -2488,6 +2521,12 @@ Add-Test 'Get-ActionPlan on a pod row: pod texts, never the infra' {
     $p = Get-ActionPlan 'startstop' $row $s 'podman'
     Assert-Equal "Stop pod 'web' (2 active containers)?" ($p.Prompts -join '|') 'stop prompt'
     Assert-Equal 'stop n1 p1' ($p.Arguments -join ' ') 'stop ids, no infra'
+    # the infra of a project's pod is in the stack: S and r leave it out
+    $t = [string][char]9
+    $ps = @((@('s1', 'shop-app', 'running', 'S:Up', 'img', 'P:', 'L:shop', 'D:pod_shop', 'I:false') -join $t),
+        (@('s0', 'shop-infra', 'running', 'S:Up', 'img', 'P:', 'L:', 'D:pod_shop', 'I:true') -join $t))
+    $stack = [pscustomobject]@{ Kind = 'group'; Key = '@G:stack:shop'; Group = 'stack:shop'; Pods = 'pod pod_shop'; Total = 2; Active = 2 }
+    Assert-Equal 'restart s1' ((Get-ActionPlan 'restart' $stack @(ConvertTo-Snapshot $ps @()) 'podman').Arguments -join ' ') 'stack ids, no infra'
     $none = [pscustomobject]@{ Kind = 'group'; Key = '@G:-'; Group = '-'; Pods = ''; Total = 1; Active = 1 }
     Assert-Equal 'restart: these containers do not belong to a compose project or a pod' (Get-ActionPlan 'restart' $none $s 'podman').Message 'podman message'
     Assert-Equal 'restart: these containers do not belong to a compose project' (Get-ActionPlan 'restart' $none $s 'docker').Message 'docker message unchanged'
@@ -2508,6 +2547,10 @@ Add-Test 'Key I shows the infra with podman only; the status line says [infra]' 
     $S.ShowInfra = $false
     $text = (@(New-Frame $S 120 20) | ForEach-Object { Remove-Escape $_ }) -join "`n"
     Assert-False ($text.Contains('[infra]')) 'status line without infra'
+    # docker with KONTOP_INFRA=show: no [infra], the screen stays as before
+    $S.ShowInfra = $true; $S.PsVariant = 'docker'
+    $text = (@(New-Frame $S 120 20) | ForEach-Object { Remove-Escape $_ }) -join "`n"
+    Assert-False ($text.Contains('[infra]')) 'docker: no [infra]'
 }
 
 Add-Test 'Resolve-InfraSetting and the help mention KONTOP_INFRA' {

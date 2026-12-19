@@ -410,9 +410,13 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtabl
         $project = Get-SplitField $f 6
         if ($project.StartsWith('L:', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
         $g = ConvertTo-GroupKey (ConvertTo-SafeName $project) $pod
-        if (-not $podGroup.ContainsKey($pod) -or [string]::CompareOrdinal($g.Substring($g.IndexOf(':') + 1), $podGroup[$pod].Substring($podGroup[$pod].IndexOf(':') + 1)) -lt 0) {
-            $podGroup[$pod] = $g
-        }
+        if (-not $podGroup.ContainsKey($pod)) { $podGroup[$pod] = $g; continue }
+        # the first by name, as the groups are sorted: case ignored, then ordinal
+        $a = $g.Substring($g.IndexOf(':') + 1)
+        $b = $podGroup[$pod].Substring($podGroup[$pod].IndexOf(':') + 1)
+        $c = Compare-Name $a $b
+        if ($c -eq 0) { $c = [string]::CompareOrdinal($a, $b) }
+        if ($c -lt 0) { $podGroup[$pod] = $g }
     }
     foreach ($raw in $PsLines) {
         # nothing from the engine may carry control characters to the screen (CWE-150)
@@ -488,9 +492,14 @@ function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invo
             $r = & $Invoker (Get-PsCommand $Shared.PsVariant)
         }
         else {
+            # podman runs a template only on the rows: with no container it accepts the
+            # docker one too, so the variant is kept only once ps lists something
             foreach ($v in (Get-PsVariantOrder $Engine)) {
                 $r = & $Invoker (Get-PsCommand $v)
-                if ($r.ExitCode -eq 0) { $Shared.PsVariant = $v; break }
+                if ($r.ExitCode -eq 0) {
+                    if (@($r.Out | Where-Object { $_ }).Count -gt 0) { $Shared.PsVariant = $v }
+                    break
+                }
             }
         }
         $psLines = @()
@@ -562,7 +571,7 @@ $script:RefresherFunctions = @(
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
     'ConvertTo-SafeName', 'ConvertTo-GroupKey', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
-    'Get-ExitCode', 'Get-StateText', 'Update-OomCache',
+    'Get-ExitCode', 'Get-StateText', 'Update-OomCache', 'Compare-Name',
     'Format-Bytes', 'Format-MemUsage'
 )
 
@@ -1002,7 +1011,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if ($S.Filter) { $status += "   Filter: $($S.Filter)" }
         if (-not $S.ShowAll) { $status += '   [active only]' }
         if ($S.Group) { $status += '   [groups]' }
-        if ($S.ShowInfra) { $status += '   [infra]' }
+        if ($S.ShowInfra -and $S.PsVariant -ceq 'podman') { $status += '   [infra]' }
         if ($status.Length -gt $cols - 1) { $status = $status.Substring(0, $cols - 1) }
         $lines.Add((Add-ClearToEnd ($script:Dim + $status + $script:Reset) $status.Length $Width))
     }
@@ -1058,7 +1067,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
             if ($gpod) {
                 $avail = $cols - $gpre.Length - $gsuf.Length - $gname.Length - 2
                 if ($avail -ge $gpod.Length) { $gtext += "  $gpod" }
-                elseif ($avail -gt $ell.Length + 3) { $gtext += '  ' + $gpod.Substring(0, $avail - $ell.Length) + $ell }
+                elseif ($avail -gt $ell.Length + 4) { $gtext += '  ' + $gpod.Substring(0, $avail - $ell.Length) + $ell }
             }
             $avail = $cols - $gpre.Length - $gsuf.Length
             if ($gtext.Length -gt $avail -and $avail -gt $ell.Length) { $gtext = $gtext.Substring(0, $avail - $ell.Length) + $ell }
@@ -1442,7 +1451,7 @@ function Get-HelpLines([string]$Self) {
         ''
         "$b View$r"
         '   c  m  n         sort by CPU / memory used / name; the same key again reverses the order'
-        '   /               filter on name and project (Enter applies, ESC cancels or clears)'
+        '   /               filter on name, project or pod (Enter applies, ESC cancels or clears)'
         '   a               show / hide stopped containers'
         '   t               group by compose project or pod'
         '   I               show / hide the infra containers of podman pods'

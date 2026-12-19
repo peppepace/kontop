@@ -20,7 +20,7 @@
 #   ↑/↓ or k/j  navigation         g / G    top / bottom of the list
 #   PgUp/PgDn   page               ? or h   help
 #   c / m / n   sort by CPU / memory used / name (press the same key again to reverse)
-#   /           filter by name or project (Enter applies, ESC cancels/clears)
+#   /           filter by name, project or pod (Enter applies, ESC cancels/clears)
 #   a           show / hide stopped containers
 #   t           group by compose project or podman pod
 #   I           show / hide the infra containers of podman pods
@@ -180,21 +180,32 @@ ps_args() {
   esac
   R_PSARGS+=(--format "$f")
 }
-# probe_ps: tries the variants and keeps the first the engine accepts in
-# PS_VARIANT, with its output in R_PSOUT (empty, PS_VARIANT unchanged, if every
-# variant fails). Called at startup in the main shell, before the refresher: the
-# refresher is a background subshell, so a variant it found would stay there,
-# unknown to key I and the messages.
+# probe_ps: tries the variants; the output of the first the engine accepts goes
+# to R_PSOUT. The variant is kept in PS_VARIANT only if ps listed something:
+# podman runs a template only on the rows, so with no container it accepts the
+# docker one too ({{.Label}}) and would reject it at the first container.
 probe_ps() {
   local v
   R_PSOUT=""
   ps_variants
   for v in "${R_VARIANTS[@]}"; do
     ps_args "$v"
-    if R_PSOUT=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null); then PS_VARIANT=$v; return 0; fi
+    if R_PSOUT=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null); then
+      [[ -n "$R_PSOUT" ]] && PS_VARIANT=$v
+      return 0
+    fi
     R_PSOUT=""
   done
   return 1
+}
+# name_before A B: true if A comes before B, case ignored, then byte by byte,
+# the same order as PowerShell. Only for the rare pod whose containers are in
+# more than one group (the names are [A-Za-z0-9_.-]).
+name_before() {
+  local LC_ALL=C a b
+  a=$(tr '[:upper:]' '[:lower:]' <<< "$1"); b=$(tr '[:upper:]' '[:lower:]' <<< "$2")
+  # shellcheck disable=SC2071  # string comparisons, in the C locale
+  if [[ "$a" != "$b" ]]; then [[ "$a" < "$b" ]]; else [[ "$1" < "$2" ]]; fi
 }
 # group_of PROJECT POD: the group key in R_GROUP. The compose project comes
 # first, then the pod: 'stack:shop', 'pod:web', or '-'. The colon is outside
@@ -436,7 +447,7 @@ full_cleanup() {
     wait "$REFRESH_PID" 2>/dev/null
   fi
   [[ -n "$LOG_FIFO" ]] && rm -f "$LOG_FIFO" 2>/dev/null
-  [[ -n "$SNAP" ]] && rm -f "$SNAP" "${SNAP}.tmp" 2>/dev/null
+  [[ -n "$SNAP" ]] && rm -f "$SNAP" "${SNAP}.tmp" "${SNAP}.variant" 2>/dev/null
   [[ -n "$WORKDIR" ]] && rmdir "$WORKDIR" 2>/dev/null
   # Alternate screen: on exit the terminal goes back to what it showed before.
   if (( ALT_SCREEN )); then
@@ -717,7 +728,6 @@ emit_snapshot() {
     ps_args "$PS_VARIANT"
     ps_out=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null) || ps_out=""
   else
-    # not found at startup (the engine did not answer): tried again here
     probe_ps
     ps_out=$R_PSOUT
   fi
@@ -743,9 +753,8 @@ emit_snapshot() {
     cpod=${cpod//[^A-Za-z0-9_.-]/_}
     group_of "$cproj" "$cpod"
     for (( i=0; i<${#pod_names[@]}; i++ )); do [[ "${pod_names[i]}" == "$cpod" ]] && break; done
-    # shellcheck disable=SC2071  # names compared as strings: the first by name wins
     if (( i == ${#pod_names[@]} )); then pod_names+=("$cpod"); pod_groups+=("$R_GROUP")
-    elif [[ "${R_GROUP#*:}" < "${pod_groups[i]#*:}" ]]; then pod_groups[i]=$R_GROUP
+    elif name_before "${R_GROUP#*:}" "${pod_groups[i]#*:}"; then pod_groups[i]=$R_GROUP
     fi
   done <<< "$ps_out"
 
@@ -790,8 +799,15 @@ emit_snapshot() {
   done <<< "$ps_out"
 }
 
+# The refresher is a background subshell: the variant of ps it finds is written
+# next to the snapshot, once, for the main shell (key I, messages), which reads
+# it in update_stats. It is written before the snapshot that needs it.
+VARIANT_WRITTEN=""
 write_snapshot() {
   emit_snapshot > "${SNAP}.tmp" 2>/dev/null
+  if [[ -n "$PS_VARIANT" && "$PS_VARIANT" != "$VARIANT_WRITTEN" ]]; then
+    printf '%s\n' "$PS_VARIANT" > "${SNAP}.variant" 2>/dev/null && VARIANT_WRITTEN=$PS_VARIANT
+  fi
   mv -f "${SNAP}.tmp" "$SNAP" 2>/dev/null
 }
 
@@ -843,6 +859,11 @@ update_stats() {
   RAW=()
   if [[ -s "$SNAP" ]]; then
     while IFS= read -r line; do RAW+=("$line"); done < "$SNAP"
+  fi
+  # the variant found by the refresher (see write_snapshot)
+  if [[ -z "$PS_VARIANT" && -s "${SNAP}.variant" ]]; then
+    IFS= read -r line < "${SNAP}.variant"
+    case "$line" in docker|podman|base) PS_VARIANT=$line ;; esac
   fi
 
   GRP_NAMES=(); GRP_N=(); GRP_ACT=(); GRP_PODS=(); NTOTAL=0; TOTAL_MEMU=0
@@ -906,7 +927,9 @@ update_stats() {
   CPU_PCT="0.0"; MEM_PCT="0.0"
   if (( ${#RAW[@]} > 0 )); then
     read -r CPU_PCT MEM_PCT < <(
-      printf '%s\n' "${RAW[@]}" | awk -F'\t' -v cores="$CORES" -v memu="$TOTAL_MEMU" -v memt="$MEM_TOTAL" '
+      printf '%s\n' "${RAW[@]}" | awk -F'\t' -v cores="$CORES" -v memu="$TOTAL_MEMU" -v memt="$MEM_TOTAL" -v hide=$(( ! SHOW_INFRA )) '
+        # a hidden infra container counts neither in CPU nor in MEM (field 15)
+        hide && $15 == 1 { next }
         { c=$5; m=$6; gsub(/,/,".",c); gsub(/,/,".",m)
           gsub(/[^0-9.]/,"",c); gsub(/[^0-9.]/,"",m); C+=c+0; M+=m+0 }
         # The sums are rounded to 4 decimals first, as they always were: a
@@ -1117,7 +1140,7 @@ draw() {
     [[ -n "$FILTER" ]] && statusline+="   Filter: ${FILTER}"
     (( SHOW_ALL )) || statusline+="   [active only]"
     (( GROUP )) && statusline+="   [groups]"
-    (( SHOW_INFRA )) && statusline+="   [infra]"
+    (( SHOW_INFRA )) && [[ "$PS_VARIANT" == podman ]] && statusline+="   [infra]"
     statusline=${statusline:0:cols-1}
     eol=""; (( ${#statusline} != width )) && eol=$CLR_EOL
     L+=("${DIM}${statusline}${RESET}${eol}")
@@ -1189,7 +1212,7 @@ draw() {
       if [[ -n "$gpod" ]]; then
         gavail=$(( cols - ${#gpre} - ${#gsuf} - ${#gname} - 2 ))
         if (( gavail >= ${#gpod} )); then gtext+="  ${gpod}"
-        elif (( gavail > ${#ELL} + 3 )); then gtext+="  ${gpod:0:gavail-${#ELL}}${ELL}"
+        elif (( gavail > ${#ELL} + 4 )); then gtext+="  ${gpod:0:gavail-${#ELL}}${ELL}"
         fi
       fi
       gavail=$(( cols - ${#gpre} - ${#gsuf} ))
@@ -1306,7 +1329,7 @@ show_help() {
     "" \
     "${b} View${r}" \
     "   c  m  n         sort by CPU / memory used / name; the same key again reverses the order" \
-    "   /               filter on name and project (Enter applies, ESC cancels or clears)" \
+    "   /               filter on name, project or pod (Enter applies, ESC cancels or clears)" \
     "   a               show / hide stopped containers" \
     "   t               group by compose project or pod" \
     "   I               show / hide the infra containers of podman pods" \
@@ -1870,7 +1893,6 @@ fi
 [[ "$ENGINE" == *docker* ]] && PIDS_FIELD="PIDs"
 
 detect_engine_info
-probe_ps
 
 trap full_cleanup EXIT
 trap 'exit 130' INT
