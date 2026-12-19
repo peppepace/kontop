@@ -20,9 +20,10 @@
 #   ↑/↓ or k/j  navigation         g / G    top / bottom of the list
 #   PgUp/PgDn   page               ? or h   help
 #   c / m / n   sort by CPU / memory used / name (press the same key again to reverse)
-#   /           filter by name or project (Enter applies, ESC cancels/clears)
+#   /           filter by name, project or pod (Enter applies, ESC cancels/clears)
 #   a           show / hide stopped containers
-#   t           group by compose project
+#   t           group by compose project or podman pod
+#   I           show / hide the infra containers of podman pods
 #   l           live logs (q or ESC to go back)
 #   L           logs in less, to scroll and search (q to go back)
 #   s           shell in the container     i   inspect
@@ -36,9 +37,12 @@
 # name | cpu | mem.
 #
 # Groups (key t): containers are gathered by compose project (label
-# com.docker.compose.project). On a group row S starts/stops and r restarts all
-# the containers of the project; the commands go straight to the engine, so the
-# depends_on order is NOT honoured.
+# com.docker.compose.project) or, with podman, by pod when they have no
+# project. A project row also names the pod of its containers. On a group row
+# S starts/stops and r restarts all the containers of the group; the commands
+# go straight to the engine, so the depends_on order is NOT honoured.
+# The infra container podman adds to a pod is hidden: key I or KONTOP_INFRA=show
+# shows it, inside the group of its pod. Group actions never include it.
 #
 # Columns: NAME STATE HEALTH CPU% MEM% MEM-USAGE PORTS UPTIME PIDS IMAGE NET-I/O BLOCK-I/O.
 # PORTS lists only the ports published on the host: '8443' (same port in the
@@ -57,7 +61,7 @@ if (( BASH_VERSINFO[0] < 3 || (BASH_VERSINFO[0] == 3 && BASH_VERSINFO[1] < 2) ))
 fi
 
 # Same version as kontop.ps1 (checked by .github/check-version.sh in CI).
-KONTOP_VERSION="1.3.3"
+KONTOP_VERSION="1.4.0"
 RELEASES_API="https://api.github.com/repos/peppepace/kontop/releases/latest"
 RELEASES_PAGE="https://github.com/peppepace/kontop/releases/latest"
 
@@ -92,7 +96,8 @@ ENGINE=""
 SORT="name"                        # sort key: name | cpu | mem
 declare -i SORT_REV=0              # 1 = reversed with respect to the natural order
 declare -i SHOW_ALL=0              # 0 = hide stopped containers (default); key a
-declare -i GROUP=1                 # 1 = group by compose project (default); key t
+declare -i GROUP=1                 # 1 = group by compose project or pod (default); key t
+declare -i SHOW_INFRA=0            # 1 = show the infra containers of podman pods; key I, KONTOP_INFRA
 FILTER=""                          # substring searched in name and project
 declare -i FILTER_EDIT=0           # 1 = the filter is being typed
 declare -i SELECTED=0 OFFSET=0 COUNT=0
@@ -146,13 +151,76 @@ printf -v SPACES '%*s' 400 ''
 # interprets the "\t" sequence in the template. Fields that may be empty carry
 # a prefix (S: P: L:): TAB is whitespace for IFS and 'read' would merge two
 # consecutive separators, shifting the columns.
-# The compose project label is read with '.Label': if the engine rejects the
-# template, emit_snapshot falls back to the format without it (PS_LABEL=0).
-PS_LABEL=1
-ps_fmt() {
+# The engines read the compose project label differently, and each rejects the
+# other's template (docker 29, podman 4.9):
+#   docker  ps -a          {{.Label "..."}}
+#   podman  ps -a --pod    {{index .Labels "..."}}, plus the pod name
+#                          ({{.PodName}}, empty without --pod) and {{.IsInfra}}
+#   base    ps -a          no label: no groups
+# emit_snapshot tries them and keeps the first one the engine accepts
+# (PS_VARIANT). An engine whose name starts with 'podman' is asked the podman
+# variant first, so that a podman that also took {{.Label}} keeps its pods; the
+# name only sets the order, the engine has the last word ('docker' may well be
+# podman, through the podman-docker package).
+PS_VARIANT=""
+ps_variants() {
+  case "${ENGINE##*/}" in
+    podman*) R_VARIANTS=(podman docker base) ;;
+    *)       R_VARIANTS=(docker podman base) ;;
+  esac
+}
+# ps_args VARIANT: the arguments of 'ps' for that variant, in R_PSARGS.
+ps_args() {
   local f=$'{{.ID}}\t{{.Names}}\t{{.State}}\tS:{{.Status}}\t{{.Image}}\tP:{{.Ports}}'
-  (( PS_LABEL )) && f+=$'\tL:{{.Label "com.docker.compose.project"}}'
-  printf '%s' "$f"
+  R_PSARGS=(ps -a)
+  case "$1" in
+    docker) f+=$'\tL:{{.Label "com.docker.compose.project"}}' ;;
+    podman) R_PSARGS+=(--pod)
+            f+=$'\tL:{{index .Labels "com.docker.compose.project"}}\tD:{{.PodName}}\tI:{{.IsInfra}}' ;;
+  esac
+  R_PSARGS+=(--format "$f")
+}
+# probe_ps: tries the variants; the output of the first the engine accepts goes
+# to R_PSOUT. The variant is kept in PS_VARIANT only if ps listed something:
+# podman runs a template only on the rows, so with no container it accepts the
+# docker one too ({{.Label}}) and would reject it at the first container.
+probe_ps() {
+  local v
+  R_PSOUT=""
+  ps_variants
+  for v in "${R_VARIANTS[@]}"; do
+    ps_args "$v"
+    if R_PSOUT=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null); then
+      [[ -n "$R_PSOUT" ]] && PS_VARIANT=$v
+      return 0
+    fi
+    R_PSOUT=""
+  done
+  return 1
+}
+# name_before A B: true if A comes before B, case ignored, then byte by byte,
+# the same order as PowerShell. Only for the rare pod whose containers are in
+# more than one group (the names are [A-Za-z0-9_.-]).
+name_before() {
+  local LC_ALL=C a b
+  a=$(tr '[:upper:]' '[:lower:]' <<< "$1"); b=$(tr '[:upper:]' '[:lower:]' <<< "$2")
+  # shellcheck disable=SC2071  # string comparisons, in the C locale
+  if [[ "$a" != "$b" ]]; then [[ "$a" < "$b" ]]; else [[ "$1" < "$2" ]]; fi
+}
+# group_of PROJECT POD: the group key in R_GROUP. The compose project comes
+# first, then the pod: 'stack:shop', 'pod:web', or '-'. The colon is outside
+# the names' alphabet, so a project and a pod with the same name stay apart.
+group_of() {
+  if [[ "$1" != "-" ]]; then R_GROUP="stack:$1"
+  elif [[ "$2" != "-" ]]; then R_GROUP="pod:$2"
+  else R_GROUP="-"
+  fi
+}
+# group_label KEY: for the messages, 'stack' or 'pod' in R_GKIND, the name in
+# R_GNAME and "stack 'shop'" in R_GLABEL.
+group_label() {
+  R_GKIND=${1%%:*}; R_GNAME=${1#*:}
+  R_GLABEL="${R_GKIND} '${R_GNAME}'"
 }
 # The PID field is called .PIDS in podman and .PIDs in docker: an unknown field
 # makes the whole command fail, so the name is a variable and fetch_stats
@@ -176,9 +244,10 @@ declare -i C_NAME=0 C_PORTS=6 C_IMAGE=9
 declare -i MIN_COLS=5 NAME_MIN=12 NAME_MAX=40 PORTS_MIN=5 PORTS_MAX=36 IMAGE_MIN=5 IMAGE_MAX=28
 
 # Footer entries, in priority order: (key label)... On narrow terminals only
-# the first ones that fit on the line are shown.
+# the first ones that fit on the line are shown. I is shown only with podman:
+# the other engines have no infra containers.
 declare -a FOOT_ITEMS=('?' Help q Quit / Filter l Log s Shell S Start/Stop r Restart
-                       x Kill d Del p Pause i Inspect L LogLess t Groups a Stopped c CPU m MEM n Name)
+                       x Kill d Del p Pause i Inspect L LogLess t Groups I Infra a Stopped c CPU m MEM n Name)
 
 # ---------------- UTILITIES ----------------
 # "12,34%" -> "12.34"; any non-numeric value (e.g. "-") -> "0".
@@ -379,7 +448,7 @@ full_cleanup() {
     wait "$REFRESH_PID" 2>/dev/null
   fi
   [[ -n "$LOG_FIFO" ]] && rm -f "$LOG_FIFO" 2>/dev/null
-  [[ -n "$SNAP" ]] && rm -f "$SNAP" "${SNAP}.tmp" 2>/dev/null
+  [[ -n "$SNAP" ]] && rm -f "$SNAP" "${SNAP}.tmp" "${SNAP}.variant" 2>/dev/null
   [[ -n "$WORKDIR" ]] && rmdir "$WORKDIR" 2>/dev/null
   # Alternate screen: on exit the terminal goes back to what it showed before.
   if (( ALT_SCREEN )); then
@@ -654,15 +723,14 @@ fetch_stats() {
 # with the latest metrics read by fetch_stats.
 emit_snapshot() {
   local ps_out
-  if ! ps_out=$("$ENGINE" ps -a --format "$(ps_fmt)" 2>/dev/null); then
-    if (( PS_LABEL )); then
-      # The engine may not know '.Label': if it works without it, groups are
-      # given up for the following cycles.
-      PS_LABEL=0
-      ps_out=$("$ENGINE" ps -a --format "$(ps_fmt)" 2>/dev/null) || { PS_LABEL=1; ps_out=""; }
-    else
-      ps_out=""
-    fi
+  if [[ -n "$PS_VARIANT" ]]; then
+    # The variant was accepted once: a failure now is the engine's, not the
+    # template's, so the list stays empty until the engine answers again.
+    ps_args "$PS_VARIANT"
+    ps_out=$("$ENGINE" "${R_PSARGS[@]}" 2>/dev/null) || ps_out=""
+  else
+    probe_ps
+    ps_out=$R_PSOUT
   fi
 
   # Nothing coming from the engine may carry control characters to the screen
@@ -674,10 +742,26 @@ emit_snapshot() {
   # delimited by newlines: a single expansion per container, no maps.
   local id tmp blob="${NL}${STATS_OUT}${NL}"
 
-  local name state cstatus image cports cproj stat cpu mem memu pids net blk
-  while IFS=$'\t' read -r id name state cstatus image cports cproj; do
+  local name state cstatus image cports cproj cpod cinfra stat cpu mem memu pids net blk
+  # The infra container of a pod has no compose label: it goes to the group of
+  # the other containers of its pod (the first by name if they are in more than
+  # one), and to the pod's own group only if the pod holds nothing else.
+  local -a pod_names=() pod_groups=()
+  local -i i
+  while IFS=$'\t' read -r id name state cstatus image cports cproj cpod cinfra; do
+    cpod=${cpod#D:}; [[ -z "$cpod" || "${cinfra#I:}" == true ]] && continue
+    cproj=${cproj#L:}; cproj=${cproj//[^A-Za-z0-9_.-]/_}; [[ -z "$cproj" ]] && cproj="-"
+    cpod=${cpod//[^A-Za-z0-9_.-]/_}
+    group_of "$cproj" "$cpod"
+    for (( i=0; i<${#pod_names[@]}; i++ )); do [[ "${pod_names[i]}" == "$cpod" ]] && break; done
+    if (( i == ${#pod_names[@]} )); then pod_names+=("$cpod"); pod_groups+=("$R_GROUP")
+    elif name_before "${R_GROUP#*:}" "${pod_groups[i]#*:}"; then pod_groups[i]=$R_GROUP
+    fi
+  done <<< "$ps_out"
+
+  while IFS=$'\t' read -r id name state cstatus image cports cproj cpod cinfra; do
     [[ -z "$id" || -z "$name" ]] && continue
-    cstatus=${cstatus#S:}; cports=${cports#P:}; cproj=${cproj#L:}
+    cstatus=${cstatus#S:}; cports=${cports#P:}; cproj=${cproj#L:}; cpod=${cpod#D:}
     norm_state "$state"
     parse_health "$R_STATE" "$cstatus"
     format_ports "$cports"
@@ -687,6 +771,16 @@ emit_snapshot() {
     # The label is free text chosen by whoever creates the container: only
     # harmless characters are kept, so it can alter neither the snapshot nor the terminal.
     cproj=${cproj//[^A-Za-z0-9_.-]/_}; [[ -z "$cproj" ]] && cproj="-"
+    cpod=${cpod//[^A-Za-z0-9_.-]/_}; [[ -z "$cpod" ]] && cpod="-"
+    group_of "$cproj" "$cpod"
+    if [[ "${cinfra#I:}" == true ]]; then
+      cinfra=1
+      for (( i=0; i<${#pod_names[@]}; i++ )); do
+        [[ "${pod_names[i]}" == "$cpod" ]] && { R_GROUP=${pod_groups[i]}; break; }
+      done
+    else
+      cinfra=0
+    fi
     # Metrics only if the container is active: right after a stop STATS_OUT
     # still holds the values of the last sampling.
     stat=""
@@ -699,14 +793,22 @@ emit_snapshot() {
     else
       cpu="-"; mem="-"; memu="-"; pids="-"; net="-"; blk="-"
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    # The group is the last field: group_ids and update_stats read it from the end.
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "$name" "$id" "$R_STATE" "$R_HEALTH" "${cpu:--}" "${mem:--}" "${memu:--}" "${pids:--}" \
-      "${net:--}" "${blk:--}" "$R_PORTS" "$R_IMAGE" "$R_UPTIME" "$R_STEXT" "$cproj"
+      "${net:--}" "${blk:--}" "$R_PORTS" "$R_IMAGE" "$R_UPTIME" "$R_STEXT" "$cinfra" "$cpod" "$R_GROUP"
   done <<< "$ps_out"
 }
 
+# The refresher is a background subshell: the variant of ps it finds is written
+# next to the snapshot, once, for the main shell (key I, messages), which reads
+# it in update_stats. It is written before the snapshot that needs it.
+VARIANT_WRITTEN=""
 write_snapshot() {
   emit_snapshot > "${SNAP}.tmp" 2>/dev/null
+  if [[ -n "$PS_VARIANT" && "$PS_VARIANT" != "$VARIANT_WRITTEN" ]]; then
+    printf '%s\n' "$PS_VARIANT" > "${SNAP}.variant" 2>/dev/null && VARIANT_WRITTEN=$PS_VARIANT
+  fi
   mv -f "${SNAP}.tmp" "$SNAP" 2>/dev/null
 }
 
@@ -751,30 +853,38 @@ refresh_now() {
 
 # ---------------- DATA ----------------
 update_stats() {
-  local -a keyed=() sorted=()
-  local line name id state health cpu mem memu pids net blk ports image uptime stext proj
-  local key gkey rest prev
+  local -a keyed=() sorted=() gpods=()
+  local line name id state health cpu mem memu pids net blk ports image uptime stext infra pod proj
+  local key gkey gkind rest prev gpod
   local -i maxname=0 maxports=0 maximage=0 i found=0 nomatch=0
   RAW=()
   if [[ -s "$SNAP" ]]; then
     while IFS= read -r line; do RAW+=("$line"); done < "$SNAP"
   fi
+  # the variant found by the refresher (see write_snapshot)
+  if [[ -z "$PS_VARIANT" && -s "${SNAP}.variant" ]]; then
+    IFS= read -r line < "${SNAP}.variant"
+    case "$line" in docker|podman|base) PS_VARIANT=$line ;; esac
+  fi
 
-  GRP_NAMES=(); GRP_N=(); GRP_ACT=(); NTOTAL=0; TOTAL_MEMU=0
+  GRP_NAMES=(); GRP_N=(); GRP_ACT=(); GRP_PODS=(); NTOTAL=0; TOTAL_MEMU=0
   for line in "${RAW[@]}"; do
     [[ -z "$line" ]] && continue
-    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext proj <<< "$line"
+    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext infra pod proj <<< "$line"
     [[ -z "$name" || -z "$proj" ]] && continue
+    (( infra && ! SHOW_INFRA )) && continue
     NTOTAL+=1
     # used memory of every container, including those hidden by the filter
     if [[ "$memu" == */* ]]; then
       mem_bytes "${memu%%/*}"; (( R_BYTES > 0 )) && TOTAL_MEMU+=R_BYTES
     fi
     if ! grp_find "$proj"; then
-      GRP_NAMES+=("$proj"); GRP_N+=(0); GRP_ACT+=(0)
+      GRP_NAMES+=("$proj"); GRP_N+=(0); GRP_ACT+=(0); GRP_PODS+=(" ")
       R_IDX=$(( ${#GRP_NAMES[@]} - 1 ))
     fi
     GRP_N[R_IDX]=$(( GRP_N[R_IDX] + 1 ))
+    # the pods of the group, " p1 p2 ", for the project row
+    if [[ "$pod" != "-" && "${GRP_PODS[R_IDX]}" != *" $pod "* ]]; then GRP_PODS[R_IDX]+="$pod "; fi
     if is_active "$state"; then
       GRP_ACT[R_IDX]=$(( GRP_ACT[R_IDX] + 1 ))
     elif (( ! SHOW_ALL )); then
@@ -783,7 +893,7 @@ update_stats() {
     if [[ -n "$FILTER" ]]; then
       # case-insensitive comparison
       shopt -s nocasematch
-      [[ "$name" == *"$FILTER"* || "$proj" == *"$FILTER"* ]]; nomatch=$?
+      [[ "$name" == *"$FILTER"* || "${proj#*:}" == *"$FILTER"* ]]; nomatch=$?
       shopt -u nocasematch
       (( nomatch )) && continue
     fi
@@ -799,13 +909,15 @@ update_stats() {
             fi ;;
       *)    key=$name ;;
     esac
-    # With groups on, the project is the first key; containers without a
-    # project ("1") come after all the others ("0name").
-    gkey="0"
+    # With groups on, the group name is the first key and its kind the second
+    # (a stack before a pod with the same name); containers without a group
+    # ("1") come after all the others ("0name").
+    gkey="0"; gkind="0"
     if (( GROUP )); then
-      if [[ "$proj" == "-" ]]; then gkey="1"; else gkey="0${proj}"; fi
+      if [[ "$proj" == "-" ]]; then gkey="1"; else gkey="0${proj#*:}"; fi
+      [[ "$proj" == pod:* ]] && gkind="1"
     fi
-    keyed+=("${gkey}"$'\t'"${key}"$'\t'"${line}")
+    keyed+=("${gkey}"$'\t'"${gkind}"$'\t'"${key}"$'\t'"${line}")
   done
 
   # Meter percentages, from the totals over ALL containers (including those
@@ -816,7 +928,9 @@ update_stats() {
   CPU_PCT="0.0"; MEM_PCT="0.0"
   if (( ${#RAW[@]} > 0 )); then
     read -r CPU_PCT MEM_PCT < <(
-      printf '%s\n' "${RAW[@]}" | awk -F'\t' -v cores="$CORES" -v memu="$TOTAL_MEMU" -v memt="$MEM_TOTAL" '
+      printf '%s\n' "${RAW[@]}" | awk -F'\t' -v cores="$CORES" -v memu="$TOTAL_MEMU" -v memt="$MEM_TOTAL" -v hide=$(( ! SHOW_INFRA )) '
+        # a hidden infra container counts neither in CPU nor in MEM (field 15)
+        hide && $15 == 1 { next }
         { c=$5; m=$6; gsub(/,/,".",c); gsub(/,/,".",m)
           gsub(/[^0-9.]/,"",c); gsub(/[^0-9.]/,"",m); C+=c+0; M+=m+0 }
         # The sums are rounded to 4 decimals first, as they always were: a
@@ -846,23 +960,24 @@ update_stats() {
   (( maximage > IMAGE_MAX )) && maximage=IMAGE_MAX
   COL_W[C_IMAGE]=$maximage
 
-  # Fields of the keyed line: 1=group 2=key 3=name. Natural order: ascending
+  # Fields of the keyed line: 1=group 2=group kind 3=key 4=name. Natural order: ascending
   # alphabetical by name, descending numeric by CPU/MEM; SORT_REV reverses it.
   # Ties are sorted by name: rows whose metric is 0 or '-' stay put instead of
   # swapping at every refresh.
   # The keys are quoted: their commas are part of the key, not separators.
-  local -a sort_opts=(-t$'\t' '-k1,1')
+  local -a sort_opts=(-t$'\t' '-k1,1' '-k2,2')
   if [[ "$SORT" == "name" ]]; then
-    if (( SORT_REV )); then sort_opts+=('-k2,2fr'); else sort_opts+=('-k2,2f'); fi
+    if (( SORT_REV )); then sort_opts+=('-k3,3fr'); else sort_opts+=('-k3,3f'); fi
   else
-    if (( SORT_REV )); then sort_opts+=('-k2,2n' '-k3,3f'); else sort_opts+=('-k2,2nr' '-k3,3f'); fi
+    if (( SORT_REV )); then sort_opts+=('-k3,3n' '-k4,4f'); else sort_opts+=('-k3,3nr' '-k4,4f'); fi
   fi
   while IFS= read -r line; do
     sorted+=("$line")
-  done < <(printf '%s\n' "${keyed[@]}" | sort "${sort_opts[@]}" | cut -f3-)
+  done < <(printf '%s\n' "${keyed[@]}" | sort "${sort_opts[@]}" | cut -f4-)
 
-  # Rows to display: with groups on, every project is preceded by a header
-  # row "@G <project> <total> <active>".
+  # Rows to display: with groups on, every group is preceded by a header
+  # row "@G <group> <total> <active> <pods>"; <pods> is "pod NAME" or "N pods"
+  # for a project whose containers are in pods, empty otherwise.
   DATA=(); KEYS=(); prev=$'\001'
   for line in "${sorted[@]}"; do
     [[ -z "$line" ]] && continue
@@ -870,7 +985,13 @@ update_stats() {
       proj=${line##*"$TAB"}
       if [[ "$proj" != "$prev" ]]; then
         grp_find "$proj"
-        DATA+=("@G${TAB}${proj}${TAB}${GRP_N[R_IDX]:-0}${TAB}${GRP_ACT[R_IDX]:-0}")
+        gpod=""
+        if [[ "$proj" == stack:* ]]; then
+          read -ra gpods <<< "${GRP_PODS[R_IDX]}"
+          (( ${#gpods[@]} == 1 )) && gpod="pod ${gpods[0]}"
+          (( ${#gpods[@]} > 1 )) && gpod="${#gpods[@]} pods"
+        fi
+        DATA+=("@G${TAB}${proj}${TAB}${GRP_N[R_IDX]:-0}${TAB}${GRP_ACT[R_IDX]:-0}${TAB}${gpod}")
         KEYS+=("@G:${proj}")
         prev=$proj
       fi
@@ -943,6 +1064,7 @@ footer() {
   fi
   for (( i=0; i<${#FOOT_ITEMS[@]}; i+=2 )); do
     k=${FOOT_ITEMS[i]}; l=${FOOT_ITEMS[i+1]}
+    [[ "$k" == I && "$PS_VARIANT" != podman ]] && continue
     need=$(( ${#k} + ${#l} + 3 ))
     (( used + need > cols - 1 )) && break
     R_FOOT+="${BOLD}${FG_WHITE}${k}${RESET}${BG_CYAN}${FG_BLACK} ${l} ${RESET} "
@@ -1020,6 +1142,7 @@ draw() {
     [[ -n "$FILTER" ]] && statusline+="   Filter: ${FILTER}"
     (( SHOW_ALL )) || statusline+="   [active only]"
     (( GROUP )) && statusline+="   [groups]"
+    (( SHOW_INFRA )) && [[ "$PS_VARIANT" == podman ]] && statusline+="   [infra]"
     statusline=${statusline:0:cols-1}
     eol=""; (( ${#statusline} != width )) && eol=$CLR_EOL
     L+=("${DIM}${statusline}${RESET}${eol}")
@@ -1067,7 +1190,8 @@ draw() {
 
   # --- rows: containers and group headers ---
   local i idx line name id state health cpu mem memu pids net blk ports image uptime stext proj
-  local gname gn gact
+  local gname gn gact gpod gtext gpre gsuf
+  local -i gavail
   local rowstr selstr key val col hv selected
   for (( i=0; i<visible; i++ )); do
     idx=$(( OFFSET + i ))
@@ -1079,9 +1203,23 @@ draw() {
     (( idx == SELECTED )) && selected=1 || selected=0
 
     if [[ "$line" == "@G${TAB}"* ]]; then
-      IFS=$'\t' read -r _ gname gn gact <<< "$line"
-      [[ "$gname" == "-" ]] && gname="(no project)"
-      fit cell "$cols" l " ${SYM_GROUP} ${gname}  (${gact}/${gn} active)"
+      IFS=$'\t' read -r _ gname gn gact gpod <<< "$line"
+      case "$gname" in
+        -)     gname="(no project)" ;;
+        pod:*) gname="pod ${gname#pod:}" ;;
+        *)     gname=${gname#stack:} ;;
+      esac
+      # On a narrow window the pod is cut first, then the name: the count stays.
+      gpre=" ${SYM_GROUP} "; gsuf="  (${gact}/${gn} active)"; gtext=$gname
+      if [[ -n "$gpod" ]]; then
+        gavail=$(( cols - ${#gpre} - ${#gsuf} - ${#gname} - 2 ))
+        if (( gavail >= ${#gpod} )); then gtext+="  ${gpod}"
+        elif (( gavail > ${#ELL} + 4 )); then gtext+="  ${gpod:0:gavail-${#ELL}}${ELL}"
+        fi
+      fi
+      gavail=$(( cols - ${#gpre} - ${#gsuf} ))
+      (( ${#gtext} > gavail && gavail > ${#ELL} )) && gtext="${gtext:0:gavail-${#ELL}}${ELL}"
+      fit cell "$cols" l "${gpre}${gtext}${gsuf}"
       if (( selected )); then
         L+=("${BG_CYAN}${FG_BLACK}${cell}${RESET}")
       else
@@ -1090,7 +1228,7 @@ draw() {
       continue
     fi
 
-    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext proj <<< "$line"
+    IFS=$'\t' read -r name id state health cpu mem memu pids net blk ports image uptime stext infra pod proj <<< "$line"
     (( GROUP )) && name="  ${name}"
 
     rowstr=" "; selstr=" "
@@ -1193,9 +1331,10 @@ show_help() {
     "" \
     "${b} View${r}" \
     "   c  m  n         sort by CPU / memory used / name; the same key again reverses the order" \
-    "   /               filter on name and project (Enter applies, ESC cancels or clears)" \
+    "   /               filter on name, project or pod (Enter applies, ESC cancels or clears)" \
     "   a               show / hide stopped containers" \
-    "   t               group by compose project" \
+    "   t               group by compose project or pod" \
+    "   I               show / hide the infra containers of podman pods" \
     "" \
     "${b} Container${r}" \
     "   l               live logs (q or ESC to go back)" \
@@ -1205,13 +1344,14 @@ show_help() {
     "   r               restart                   x   kill" \
     "   d               remove (forced if active)" \
     "" \
-    "${b} Group (project row, with groups on)${r}" \
-    "   S               start / stop all the containers of the project" \
-    "   r               restart all the containers of the project" \
+    "${b} Group (group row, with groups on)${r}" \
+    "   S               start / stop all the containers of the group" \
+    "   r               restart all the containers of the group" \
     "" \
     "   ? h             this help                 q   quit" \
     "" \
     "${DIM} Initial sort key: KONTOP_SORT=name|cpu|mem variable${r}" \
+    "${DIM} Infra containers at startup: KONTOP_INFRA=show|hide variable${r}" \
     "" \
     "${DIM} Press any key to go back...${r}"
   read -rsn1 _
@@ -1221,7 +1361,7 @@ show_help() {
 
 # ---------------- SELECTION ----------------
 # Loads the selected row: for a container SEL_NAME / SEL_ID / SEL_STATE
-# (SEL_GROUP empty); for a group header SEL_GROUP = project.
+# (SEL_GROUP empty); for a group header SEL_GROUP = group key (stack:shop, pod:web, -).
 load_selected() {
   local -a f
   IFS=$'\t' read -ra f <<< "${DATA[$SELECTED]}"
@@ -1243,14 +1383,16 @@ sel_container() {
   return 1
 }
 
-# IDs of the containers of project $1 into GIDS. $2: active | inactive | all.
+# IDs of the containers of group $1 into GIDS. $2: active | inactive | all.
 # It starts from the full snapshot: the filter and 'active only' do not apply.
+# The infra container of a pod is never included: podman runs it with the pod.
 group_ids() {
-  local line name id state rest
+  local line name id state infra rest
   GIDS=()
   for line in "${RAW[@]}"; do
     [[ -z "$line" || "${line##*"$TAB"}" != "$1" ]] && continue
-    IFS=$'\t' read -r name id state rest <<< "$line"
+    IFS=$'\t' read -r name id state _ _ _ _ _ _ _ _ _ _ _ infra rest <<< "$line"
+    [[ "$infra" == 1 ]] && continue
     case "$2" in
       active)   is_active "$state" || continue ;;
       inactive) is_active "$state" && continue ;;
@@ -1388,13 +1530,33 @@ action_remove() {
   NEED_REDRAW=1
 }
 
-# Restarts the container or, on a group row, all the containers of the project.
+# The '-' group gathers the containers outside any group: an action on it is
+# refused. Pods exist only with podman, so docker keeps the old message.
+no_group_msg() {
+  if [[ "$PS_VARIANT" == podman ]]; then
+    set_msg "$1: these containers do not belong to a compose project or a pod"
+  else
+    set_msg "$1: these containers do not belong to a compose project"
+  fi
+}
+
+# Key I: shows or hides the infra containers. Only podman has them.
+toggle_infra() {
+  if [[ "$PS_VARIANT" != podman ]]; then
+    set_msg "no infra containers: they exist only in podman pods"
+    return
+  fi
+  SHOW_INFRA=$(( ! SHOW_INFRA ))
+}
+
+# Restarts the container or, on a group row, all the containers of the group.
 action_restart() {
   (( COUNT == 0 )) && return
   load_selected
   NEED_REDRAW=1
   if [[ -n "$SEL_GROUP" ]]; then
-    [[ "$SEL_GROUP" == "-" ]] && { set_msg "restart: these containers do not belong to a compose project"; return; }
+    [[ "$SEL_GROUP" == "-" ]] && { no_group_msg restart; return; }
+    group_label "$SEL_GROUP"
     # restart includes the stopped containers, like docker compose restart:
     # the confirmation says how many
     local -i stopped
@@ -1405,8 +1567,8 @@ action_restart() {
     (( ${#GIDS[@]} == 0 )) && return
     detail="${#GIDS[@]} containers"
     (( stopped > 0 )) && detail+=", ${stopped} stopped"
-    if confirm "Restart stack '${SEL_GROUP}' (${detail})?"; then
-      engine_action "restart stack ${SEL_GROUP}" restart "${GIDS[@]}"
+    if confirm "Restart ${R_GLABEL} (${detail})?"; then
+      engine_action "restart ${R_GKIND} ${R_GNAME}" restart "${GIDS[@]}"
     fi
     return
   fi
@@ -1416,24 +1578,25 @@ action_restart() {
 }
 
 # Start if the container is stopped, stop (graceful, not kill) if it is active.
-# On a group row: stops the active containers of the project if there are any,
+# On a group row: stops the active containers of the group if there are any,
 # otherwise starts them all.
 action_startstop() {
   (( COUNT == 0 )) && return
   load_selected
   NEED_REDRAW=1
   if [[ -n "$SEL_GROUP" ]]; then
-    [[ "$SEL_GROUP" == "-" ]] && { set_msg "start/stop: these containers do not belong to a compose project"; return; }
+    [[ "$SEL_GROUP" == "-" ]] && { no_group_msg start/stop; return; }
+    group_label "$SEL_GROUP"
     group_ids "$SEL_GROUP" active
     if (( ${#GIDS[@]} > 0 )); then
-      if confirm "Stop stack '${SEL_GROUP}' (${#GIDS[@]} active containers)?"; then
-        engine_action "stop stack ${SEL_GROUP}" stop "${GIDS[@]}"
+      if confirm "Stop ${R_GLABEL} (${#GIDS[@]} active containers)?"; then
+        engine_action "stop ${R_GKIND} ${R_GNAME}" stop "${GIDS[@]}"
       fi
     else
       group_ids "$SEL_GROUP" inactive
       (( ${#GIDS[@]} == 0 )) && return
-      if confirm "Start stack '${SEL_GROUP}' (${#GIDS[@]} containers)?"; then
-        engine_action "start stack ${SEL_GROUP}" start "${GIDS[@]}"
+      if confirm "Start ${R_GLABEL} (${#GIDS[@]} containers)?"; then
+        engine_action "start ${R_GKIND} ${R_GNAME}" start "${GIDS[@]}"
       fi
     fi
     return
@@ -1656,7 +1819,7 @@ if (( $# > 0 )); then
       "Usage: ${SELF} [--version | --help]" \
       "  --version   print the version and check for a newer release" \
       "  --help, -h  show this help" "" \
-      "Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem" \
+      "Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem  KONTOP_INFRA=show|hide" \
       "Inside ${SELF} press ? to see the keys."
     exit 0
   fi
@@ -1684,6 +1847,13 @@ case "$sort_env" in
   mem)  SORT="mem" ;;
   *) printable "$sort_env"
      printf '%s\n' "Error: invalid KONTOP_SORT='${R_PRINTABLE}' (allowed values: name, cpu, mem)." >&2; exit 1 ;;
+esac
+# Infra containers of podman pods at startup.
+case "${KONTOP_INFRA:-}" in
+  ""|hide) SHOW_INFRA=0 ;;
+  show)    SHOW_INFRA=1 ;;
+  *) printable "$KONTOP_INFRA"
+     printf '%s\n' "Error: invalid KONTOP_INFRA='${R_PRINTABLE}' (allowed values: show, hide)." >&2; exit 1 ;;
 esac
 shopt -u nocasematch
 
@@ -1797,6 +1967,7 @@ while true; do
     /) FILTER_EDIT=1; draw ;;
     a) SHOW_ALL=$(( ! SHOW_ALL )); update_stats; draw ;;
     t) GROUP=$(( ! GROUP )); update_stats; draw ;;
+    I) toggle_infra; update_stats; draw ;;
     '?'|h) show_help ;;
     l) action_logs ;;
     L) action_logs_less ;;

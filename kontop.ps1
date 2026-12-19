@@ -9,7 +9,7 @@
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
 # Same version as the bash script (checked by .github/check-version.sh in CI).
-$script:KontopVersion = '1.3.3'
+$script:KontopVersion = '1.4.0'
 
 $script:Sym = @{
     Up       = [string][char]0x25B2
@@ -257,11 +257,20 @@ function Remove-ControlChar([string]$Text) {
     return $Text -replace '[\x00-\x08\x0B-\x1F\x7F-\x9F]', ''
 }
 
-# The compose project label ends up in a column: only a safe alphabet is kept.
-function ConvertTo-SafeProject([string]$Label) {
+# A compose project or pod name ends up in a column: only a safe alphabet is kept.
+function ConvertTo-SafeName([string]$Label) {
     $p = $Label -replace '[^A-Za-z0-9_.-]', '_'
     if ($p -eq '') { return '-' }
     return $p
+}
+
+# The group of a container from its safe project and pod names: the compose project
+# first, then the pod ('stack:shop', 'pod:web', or '-'). The colon is outside the
+# names' alphabet, so a project and a pod with the same name stay apart.
+function ConvertTo-GroupKey([string]$Project, [string]$Pod) {
+    if ($Project -cne '-') { return "stack:$Project" }
+    if ($Pod -cne '-') { return "pod:$Pod" }
+    return '-'
 }
 
 # Keeps only U+0020-U+007E (for text such as engine error messages).
@@ -305,14 +314,34 @@ function Protect-LogLine([string]$Line) {
 # 'ps -a' is the primary source (it includes stopped containers); 'stats' gives
 # the metrics of running containers only, joined by ID. Separators are real TABs,
 # so they do not depend on how the engine reads "\t". Fields that may be empty
-# carry a prefix (S: P: L:) so a split can never shift the columns.
+# carry a prefix (S: P: L: D: I:) so a split can never shift the columns.
+# The engines read the compose label differently and each rejects the other's
+# template (docker 29, podman 4.9):
+#   docker  ps -a          {{.Label ...}}
+#   podman  ps -a --pod    {{index .Labels ...}}, the pod name ({{.PodName}}, empty
+#                          without --pod) and {{.IsInfra}}
+#   base    ps -a          no label: no groups
 # The label uses the Go raw string (backticks): a double quote in an argument
 # is mangled differently by Windows PowerShell 5.1 and 7 when calling a native command.
-function Get-PsFormat([bool]$WithLabel) {
+function Get-PsCommand([ValidateSet('docker', 'podman', 'base')][string]$Variant) {
     $tab = [string][char]9
     $f = '{{.ID}}' + $tab + '{{.Names}}' + $tab + '{{.State}}' + $tab + 'S:{{.Status}}' + $tab + '{{.Image}}' + $tab + 'P:{{.Ports}}'
-    if ($WithLabel) { $f += $tab + 'L:{{.Label `com.docker.compose.project`}}' }
-    return $f
+    $a = @('ps', '-a')
+    if ($Variant -eq 'docker') { $f += $tab + 'L:{{.Label `com.docker.compose.project`}}' }
+    if ($Variant -eq 'podman') {
+        $a += '--pod'
+        $f += $tab + 'L:{{index .Labels `com.docker.compose.project`}}' + $tab + 'D:{{.PodName}}' + $tab + 'I:{{.IsInfra}}'
+    }
+    return [string[]]($a + @('--format', $f))
+}
+
+# The order the ps variants are tried in. An engine named podman is asked the podman
+# variant first, so that a podman that also took {{.Label}} keeps its pods; the name
+# only sets the order, the engine has the last word ('docker' may well be podman).
+function Get-PsVariantOrder([string]$Engine) {
+    $leaf = ($Engine -split '[\\/]')[-1]
+    if ($leaf -like 'podman*') { return [string[]]@('podman', 'docker', 'base') }
+    return [string[]]@('docker', 'podman', 'base')
 }
 
 # The PID field is .PIDS in podman and .PIDs in docker: an unknown field makes the whole command fail.
@@ -368,9 +397,30 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtabl
         $f = (Remove-ControlChar $line).Split($tab, 7)
         if ($f[0] -ne '' -and -not $stats.ContainsKey($f[0])) { $stats[$f[0]] = $f }
     }
+    # The infra container of a pod has no compose label: it goes to the group of the
+    # other containers of its pod (the first by name if they are in more than one),
+    # and to the pod's own group only if the pod holds nothing else.
+    $podGroup = @{}
+    foreach ($raw in $PsLines) {
+        $f = (Remove-ControlChar $raw).Split($tab, 9)
+        $pod = Get-SplitField $f 7
+        if ($pod.StartsWith('D:', [StringComparison]::Ordinal)) { $pod = $pod.Substring(2) }
+        if ($pod -eq '' -or (Get-SplitField $f 8) -ceq 'I:true') { continue }
+        $pod = ConvertTo-SafeName $pod
+        $project = Get-SplitField $f 6
+        if ($project.StartsWith('L:', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
+        $g = ConvertTo-GroupKey (ConvertTo-SafeName $project) $pod
+        if (-not $podGroup.ContainsKey($pod)) { $podGroup[$pod] = $g; continue }
+        # the first by name, as the groups are sorted: case ignored, then ordinal
+        $a = $g.Substring($g.IndexOf(':') + 1)
+        $b = $podGroup[$pod].Substring($podGroup[$pod].IndexOf(':') + 1)
+        $c = Compare-Name $a $b
+        if ($c -eq 0) { $c = [string]::CompareOrdinal($a, $b) }
+        if ($c -lt 0) { $podGroup[$pod] = $g }
+    }
     foreach ($raw in $PsLines) {
         # nothing from the engine may carry control characters to the screen (CWE-150)
-        $f = (Remove-ControlChar $raw).Split($tab, 7)
+        $f = (Remove-ControlChar $raw).Split($tab, 9)
         $id = Get-SplitField $f 0
         $name = Get-SplitField $f 1
         if ($id -eq '' -or $name -eq '') { continue }
@@ -380,6 +430,13 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtabl
         if ($ports.StartsWith('P:', [StringComparison]::Ordinal)) { $ports = $ports.Substring(2) }
         $project = Get-SplitField $f 6
         if ($project.StartsWith('L:', [StringComparison]::Ordinal)) { $project = $project.Substring(2) }
+        $project = ConvertTo-SafeName $project
+        $pod = Get-SplitField $f 7
+        if ($pod.StartsWith('D:', [StringComparison]::Ordinal)) { $pod = $pod.Substring(2) }
+        $pod = ConvertTo-SafeName $pod
+        $infra = (Get-SplitField $f 8) -ceq 'I:true'
+        $group = ConvertTo-GroupKey $project $pod
+        if ($infra -and $podGroup.ContainsKey($pod)) { $group = $podGroup[$pod] }
         $state = Get-NormalizedState (Get-SplitField $f 2)
         $active = Test-ActiveState $state
         $uptime = '-'
@@ -413,7 +470,9 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtabl
             Ports    = Format-Ports $ports
             Image    = Format-Image (Get-SplitField $f 4)
             Uptime   = $uptime
-            Project  = ConvertTo-SafeProject $project
+            Group    = $group
+            Pod      = $pod
+            Infra    = $infra
         }
     }
 }
@@ -423,19 +482,25 @@ function ConvertTo-Snapshot([string[]]$PsLines, [string[]]$StatsLines, [hashtabl
 # once, so the UI never sees a half-built one.
 function Update-Snapshot([string]$Engine, [hashtable]$Shared, [scriptblock]$Invoker, [bool]$WithStats) {
     try {
-        if (-not $Shared.ContainsKey('PsLabel')) { $Shared.PsLabel = $true }
+        if (-not $Shared.ContainsKey('PsVariant')) { $Shared.PsVariant = '' }
         if (-not $Shared.ContainsKey('PidsField')) { $Shared.PidsField = 'PIDS' }
         if (-not $Shared.ContainsKey('StatsLines')) { $Shared.StatsLines = @() }
         if (-not $Shared.ContainsKey('Oom')) { $Shared.Oom = @{} }
 
-        $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $Shared.PsLabel))
-        $r = & $Invoker $psArgs
-        if ($r.ExitCode -ne 0 -and $Shared.PsLabel) {
-            # the engine may not know '.Label': if it works without it, groups are given up
-            $Shared.PsLabel = $false
-            $psArgs = [string[]]@('ps', '-a', '--format', (Get-PsFormat $false))
-            $r = & $Invoker $psArgs
-            if ($r.ExitCode -ne 0) { $Shared.PsLabel = $true }
+        if ($Shared.PsVariant) {
+            # the variant was accepted once: a failure now is the engine's, not the template's
+            $r = & $Invoker (Get-PsCommand $Shared.PsVariant)
+        }
+        else {
+            # podman runs a template only on the rows: with no container it accepts the
+            # docker one too, so the variant is kept only once ps lists something
+            foreach ($v in (Get-PsVariantOrder $Engine)) {
+                $r = & $Invoker (Get-PsCommand $v)
+                if ($r.ExitCode -eq 0) {
+                    if (@($r.Out | Where-Object { $_ }).Count -gt 0) { $Shared.PsVariant = $v }
+                    break
+                }
+            }
         }
         $psLines = @()
         $psError = ''
@@ -502,11 +567,11 @@ function Invoke-RefresherLoop([string]$Engine, [string]$EnginePath, [hashtable]$
 
 # The functions the refresher runspace needs: the loop and everything it calls.
 $script:RefresherFunctions = @(
-    'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsFormat', 'Get-StatsFormat',
+    'Invoke-RefresherLoop', 'Update-Snapshot', 'Invoke-Engine', 'Get-PsCommand', 'Get-PsVariantOrder', 'Get-StatsFormat',
     'ConvertTo-Snapshot', 'Get-SplitField', 'Get-OrDash', 'Get-NormalizedState', 'Test-ActiveState',
     'Get-HealthStatus', 'Format-Uptime', 'Format-Image', 'Format-Ports', 'Remove-ControlChar',
-    'ConvertTo-SafeProject', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
-    'Get-ExitCode', 'Get-StateText', 'Update-OomCache',
+    'ConvertTo-SafeName', 'ConvertTo-GroupKey', 'ConvertTo-PrintableAscii', 'Get-LastErrorLine', 'ConvertTo-Bytes',
+    'Get-ExitCode', 'Get-StateText', 'Update-OomCache', 'Compare-Name',
     'Format-Bytes', 'Format-MemUsage'
 )
 
@@ -527,7 +592,7 @@ function Start-Refresher([string]$Engine, [string]$EnginePath, [int]$IntervalMs 
             Snapshot   = @()
             Error      = ''
             Stop       = $false
-            PsLabel    = $true
+            PsVariant  = ''
             PidsField  = $pidsField
             StatsLines = @()
             Oom        = @{}
@@ -591,11 +656,14 @@ function Compare-Name([string]$A, [string]$B) {
 }
 
 # Filtered, grouped and sorted rows plus totals and column widths.
+# The infra containers of podman pods are left out unless ShowInfra.
 function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [bool]$Group,
-                      [ValidateSet('name', 'cpu', 'mem')][string]$Sort, [bool]$SortRev) {
+                      [ValidateSet('name', 'cpu', 'mem')][string]$Sort, [bool]$SortRev, [bool]$ShowInfra = $false) {
     # case-sensitive like Get-GroupIds: projects differing only by case are separate groups
     $groupTotal = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
     $groupActive = New-Object 'System.Collections.Generic.Dictionary[string,int]' ([StringComparer]::Ordinal)
+    # the pods of each group, for the project row
+    $groupPods = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([StringComparer]::Ordinal)
     $totalCpu = [double]0
     $totalMem = [double]0
     $totalMemUsed = [double]0
@@ -607,19 +675,25 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
 
     foreach ($r in @($Snapshot)) {
         if ($null -eq $r -or [string]::IsNullOrEmpty($r.Name)) { continue }
+        if ($r.Infra -and -not $ShowInfra) { continue }
         $nTotal++
         $totalCpu += ConvertTo-Number $r.Cpu
         $totalMem += ConvertTo-Number $r.Mem
         $totalMemUsed += [double]$r.MemUsed
-        $proj = [string]$r.Project
-        if (-not $groupTotal.ContainsKey($proj)) { $groupTotal[$proj] = 0; $groupActive[$proj] = 0 }
+        $proj = [string]$r.Group
+        if (-not $groupTotal.ContainsKey($proj)) {
+            $groupTotal[$proj] = 0; $groupActive[$proj] = 0
+            $groupPods[$proj] = New-Object System.Collections.Generic.List[string]
+        }
         $groupTotal[$proj] = 1 + $groupTotal[$proj]
+        $pod = [string]$r.Pod
+        if ($pod -and $pod -cne '-' -and -not $groupPods[$proj].Contains($pod)) { $groupPods[$proj].Add($pod) }
         $active = Test-ActiveState $r.State
         if ($active) { $groupActive[$proj] = 1 + $groupActive[$proj] }
         elseif (-not $ShowAll) { continue }
         if ($Filter) {
             $inName = $r.Name.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
-            $inProj = $proj.IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
+            $inProj = $proj.Substring($proj.IndexOf(':') + 1).IndexOf($Filter, [StringComparison]::OrdinalIgnoreCase) -ge 0
             if (-not ($inName -or $inProj)) { continue }
         }
         if ($r.Name.Length -gt $maxName) { $maxName = $r.Name.Length }
@@ -642,13 +716,15 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $cmp = {
         param($X, $Y)
         if ($Group) {
-            $px = $X.Item.Project; $py = $Y.Item.Project
+            $px = $X.Item.Group; $py = $Y.Item.Group
             if ($px -cne $py) {
                 if ($px -ceq '-') { return 1 }
                 if ($py -ceq '-') { return -1 }
-                $c = Compare-Name $px $py
+                # by name, then a stack before a pod with the same name
+                $c = Compare-Name $px.Substring($px.IndexOf(':') + 1) $py.Substring($py.IndexOf(':') + 1)
                 # Compare-Name ignores case: names differing only by case still need a fixed order
-                if ($c -eq 0) { $c = [string]::CompareOrdinal($px, $py) }
+                if ($c -eq 0) { $c = [string]::CompareOrdinal($px.Substring($px.IndexOf(':') + 1), $py.Substring($py.IndexOf(':') + 1)) }
+                if ($c -eq 0) { $c = -[string]::CompareOrdinal($px, $py) }
                 return $c
             }
         }
@@ -669,10 +745,17 @@ function Get-ViewRows([object[]]$Snapshot, [string]$Filter, [bool]$ShowAll, [boo
     $rows = New-Object System.Collections.Generic.List[object]
     $prev = $null
     foreach ($k in $kept) {
-        $proj = [string]$k.Item.Project
+        $proj = [string]$k.Item.Group
         if ($Group -and $proj -cne $prev) {
+            # a project names the pod of its containers: 'pod NAME' or 'N pods'
+            $pods = ''
+            if ($proj.StartsWith('stack:', [StringComparison]::Ordinal)) {
+                $list = $groupPods[$proj]
+                if ($list.Count -eq 1) { $pods = "pod $($list[0])" }
+                elseif ($list.Count -gt 1) { $pods = "$($list.Count) pods" }
+            }
             $rows.Add([pscustomobject]@{
-                Kind = 'group'; Key = "@G:$proj"; Project = $proj
+                Kind = 'group'; Key = "@G:$proj"; Group = $proj; Pods = $pods
                 Total = [int]$groupTotal[$proj]; Active = [int]$groupActive[$proj]
             })
             $prev = $proj
@@ -701,13 +784,14 @@ function Select-ViewRow([string[]]$Keys, [string]$CurKey, [int]$Selected) {
     return [pscustomobject]@{ Selected = $sel; CurKey = $list[$sel] }
 }
 
-# Ids of a project's containers from the full snapshot: filter and 'active only' do not apply.
+# Ids of a group's containers from the full snapshot: filter and 'active only' do not apply.
+# The infra container of a pod is never included: podman runs it with the pod.
 # Returns a plain array ($null when empty): callers wrap it in @().
-function Get-GroupIds([object[]]$Snapshot, [string]$Project,
+function Get-GroupIds([object[]]$Snapshot, [string]$Group,
                       [ValidateSet('active', 'inactive', 'all')][string]$Which) {
     $ids = New-Object System.Collections.Generic.List[string]
     foreach ($r in @($Snapshot)) {
-        if ($null -eq $r -or $r.Project -cne $Project) { continue }
+        if ($null -eq $r -or $r.Group -cne $Group -or $r.Infra) { continue }
         $active = Test-ActiveState $r.State
         if ($Which -eq 'active' -and -not $active) { continue }
         if ($Which -eq 'inactive' -and $active) { continue }
@@ -745,9 +829,10 @@ $script:MinCols = 5
 $script:MsgTtlSeconds = 5
 
 # Footer entries in priority order: key, label. Narrow terminals show only the first ones that fit.
+# I is shown only with podman: the other engines have no infra containers.
 $script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 'Shell', 'S', 'Start/Stop',
     'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
-    't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
+    't', 'Groups', 'I', 'Infra', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
 
 # htop-style bar: LABEL[||||||||          12.3%], or LABEL[||||   2.3G/15.6G 12.3%] with a detail.
 function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$Detail = '') {
@@ -774,7 +859,7 @@ function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$De
 
 # At most $Width - 1 columns wide (the last column stays free). While the filter is typed it
 # shows the input field.
-function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
+function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter, [string]$PsVariant = '') {
     $sb = New-Object System.Text.StringBuilder
     if ($FilterEdit) {
         $need = [Math]::Max(1, $Width - 39)
@@ -788,6 +873,7 @@ function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
     for ($i = 0; $i -lt $script:FootItems.Count; $i += 2) {
         $k = $script:FootItems[$i]
         $l = $script:FootItems[$i + 1]
+        if ($k -ceq 'I' -and $PsVariant -ne 'podman') { continue }
         $need = $k.Length + $l.Length + 3
         if ($used + $need -gt $Width - 1) { break }
         [void]$sb.Append($script:Bold).Append($script:FgWhite).Append($k).Append($script:Reset)
@@ -927,6 +1013,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         if ($S.Filter) { $status += "   Filter: $($S.Filter)" }
         if (-not $S.ShowAll) { $status += '   [active only]' }
         if ($S.Group) { $status += '   [groups]' }
+        if ($S.ShowInfra -and $S.PsVariant -ceq 'podman') { $status += '   [infra]' }
         if ($status.Length -gt $cols - 1) { $status = $status.Substring(0, $cols - 1) }
         $lines.Add((Add-ClearToEnd ($script:Dim + $status + $script:Reset) $status.Length $Width))
     }
@@ -969,9 +1056,24 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         $isSel = ($idx -eq $selected)
 
         if ($row.Kind -eq 'group') {
-            $gname = [string]$row.Project
+            $gname = [string]$row.Group
             if ($gname -eq '-') { $gname = '(no project)' }
-            $cell = Format-Fit " $($script:Sym.Group) $gname  ($($row.Active)/$($row.Total) active)" $cols 'l'
+            elseif ($gname.StartsWith('pod:', [StringComparison]::Ordinal)) { $gname = 'pod ' + $gname.Substring(4) }
+            else { $gname = $gname.Substring($gname.IndexOf(':') + 1) }
+            # on a narrow window the pod is cut first, then the name: the count stays
+            $ell = $script:Sym.Ellipsis
+            $gpre = " $($script:Sym.Group) "
+            $gsuf = "  ($($row.Active)/$($row.Total) active)"
+            $gtext = $gname
+            $gpod = [string]$row.Pods
+            if ($gpod) {
+                $avail = $cols - $gpre.Length - $gsuf.Length - $gname.Length - 2
+                if ($avail -ge $gpod.Length) { $gtext += "  $gpod" }
+                elseif ($avail -gt $ell.Length + 4) { $gtext += '  ' + $gpod.Substring(0, $avail - $ell.Length) + $ell }
+            }
+            $avail = $cols - $gpre.Length - $gsuf.Length
+            if ($gtext.Length -gt $avail -and $avail -gt $ell.Length) { $gtext = $gtext.Substring(0, $avail - $ell.Length) + $ell }
+            $cell = Format-Fit ($gpre + $gtext + $gsuf) $cols 'l'
             if ($isSel) { $lines.Add($script:BgCyan + $script:FgBlack + $cell + $script:Reset) }
             else { $lines.Add($script:Bold + $cell + $script:Reset) }
             continue
@@ -999,7 +1101,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         else { $lines.Add((Add-ClearToEnd $sb.ToString() $vis $Width)) }
     }
 
-    $footer = Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)
+    $footer = Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter) ([string]$S.PsVariant)
     $lines.Add((Add-ClearToEnd $footer $script:ColourRegex.Replace($footer, '').Length $Width))
     return $lines.ToArray()
 }
@@ -1037,6 +1139,13 @@ function Resolve-SortSetting([string]$Value) {
     throw "Error: invalid KONTOP_SORT='$Value' (allowed values: name, cpu, mem)."
 }
 
+# Infra containers of podman pods at startup, from KONTOP_INFRA (empty means hide).
+function Resolve-InfraSetting([string]$Value) {
+    if ($Value -eq '' -or $Value -ieq 'hide') { return $false }
+    if ($Value -ieq 'show') { return $true }
+    throw "Error: invalid KONTOP_INFRA='$Value' (allowed values: show, hide)."
+}
+
 # Name the script was launched with, without path or extension, reduced to safe characters.
 # 'run', 'version', 'help', or the error text for anything else on the command line.
 function Get-CommandLineAction([string[]]$Arguments, [string]$Self = 'kontop') {
@@ -1058,7 +1167,7 @@ function Get-CommandLineHelp([string]$Self) {
         '  --version   print the version and check for a newer release',
         '  --help, -h  show this help',
         '',
-        'Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem',
+        'Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem  KONTOP_INFRA=show|hide',
         "Inside $Self press ? to see the keys."
     )
 }
@@ -1253,6 +1362,18 @@ function Set-Sort([hashtable]$S, [string]$Sort) {
 }
 
 # Applies a key to the state. Returns '' or the command the main loop must run.
+# Key I: shows or hides the infra containers. Only podman has them (PsVariant comes
+# from the refresher).
+function Switch-Infra([hashtable]$S) {
+    if ($S.PsVariant -cne 'podman') {
+        $S.Msg = 'no infra containers: they exist only in podman pods'
+        $S.MsgTime = [datetime]::Now
+        return
+    }
+    $S.ShowInfra = -not $S.ShowInfra
+    $S.NeedView = $true
+}
+
 function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
     if (Test-InterruptKey $Key) { return 'interrupt' }
 
@@ -1301,6 +1422,7 @@ function Invoke-KeyCommand([hashtable]$S, [ConsoleKeyInfo]$Key) {
         '/' { $S.FilterEdit = $true; return '' }
         'a' { $S.ShowAll = -not $S.ShowAll; $S.NeedView = $true; return '' }
         't' { $S.Group = -not $S.Group; $S.NeedView = $true; return '' }
+        'I' { Switch-Infra $S; return '' }
         '?' { return 'help' }
         'h' { return 'help' }
         'l' { return 'logs' }
@@ -1331,9 +1453,10 @@ function Get-HelpLines([string]$Self) {
         ''
         "$b View$r"
         '   c  m  n         sort by CPU / memory used / name; the same key again reverses the order'
-        '   /               filter on name and project (Enter applies, ESC cancels or clears)'
+        '   /               filter on name, project or pod (Enter applies, ESC cancels or clears)'
         '   a               show / hide stopped containers'
-        '   t               group by compose project'
+        '   t               group by compose project or pod'
+        '   I               show / hide the infra containers of podman pods'
         ''
         "$b Container$r"
         '   l               live logs (q or ESC to go back)'
@@ -1343,13 +1466,14 @@ function Get-HelpLines([string]$Self) {
         '   r               restart                   x   kill'
         '   d               remove (forced if active)'
         ''
-        "$b Group (project row, with groups on)$r"
-        '   S               start / stop all the containers of the project'
-        '   r               restart all the containers of the project'
+        "$b Group (group row, with groups on)$r"
+        '   S               start / stop all the containers of the group'
+        '   r               restart all the containers of the group'
         ''
         '   ? h             this help                 q   quit'
         ''
         "$d Initial sort key: KONTOP_SORT=name|cpu|mem variable$r"
+        "$d Infra containers at startup: KONTOP_INFRA=show|hide variable$r"
         ''
         "$d Press any key to go back...$r"
     )
@@ -1373,18 +1497,23 @@ function Get-GroupMessage([string]$Label) {
 # What an action on the selected row would do, without doing it: either a Message
 # (not applicable, or nothing to do when empty) or the Prompts to confirm, then
 # Description + Arguments for the engine. Texts are those of the bash version.
+# PsVariant: pods exist only with podman, so the '-' group message names them only there.
 function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'remove')][string]$Action,
-                        [object]$Row, [object[]]$Snapshot) {
+                        [object]$Row, [object[]]$Snapshot, [string]$PsVariant = '') {
     $plan = [pscustomobject]@{ Message = ''; Prompts = [string[]]@(); Description = ''; Arguments = [string[]]@() }
     if ($Row.Kind -eq 'group') {
-        $project = [string]$Row.Project
+        $project = [string]$Row.Group
         if ($Action -eq 'startstop' -or $Action -eq 'restart') {
             $label = 'start/stop'
             if ($Action -eq 'restart') { $label = 'restart' }
             if ($project -ceq '-') {
                 $plan.Message = "${label}: these containers do not belong to a compose project"
+                if ($PsVariant -ceq 'podman') { $plan.Message += ' or a pod' }
                 return $plan
             }
+            # 'stack' or 'pod', and the name, for the messages
+            $kind = $project.Substring(0, $project.IndexOf(':'))
+            $gname = $project.Substring($project.IndexOf(':') + 1)
             $verb = $Action
             $ids = @()
             if ($Action -eq 'restart') {
@@ -1399,7 +1528,7 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
                 }
             }
             if ($ids.Count -eq 0) { return $plan }
-            $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) stack '$project'"
+            $what = "$($verb.Substring(0, 1).ToUpperInvariant())$($verb.Substring(1)) $kind '$gname'"
             if ($verb -eq 'stop') { $what += " ($($ids.Count) active containers)?" }
             elseif ($verb -eq 'restart') {
                 # restart includes the stopped containers, like docker compose restart: say how many
@@ -1409,7 +1538,7 @@ function Get-ActionPlan([ValidateSet('startstop', 'restart', 'pause', 'kill', 'r
             }
             else { $what += " ($($ids.Count) containers)?" }
             $plan.Prompts = [string[]]@($what)
-            $plan.Description = "$verb stack $project"
+            $plan.Description = "$verb $kind $gname"
             $plan.Arguments = [string[]]@(@($verb) + $ids)
             return $plan
         }
@@ -2029,6 +2158,7 @@ function Start-Kontop {
     $ErrorActionPreference = 'Stop'
     try {
         $sort = Resolve-SortSetting ([string]$env:KONTOP_SORT)
+        $showInfra = Resolve-InfraSetting ([string]$env:KONTOP_INFRA)
         $names = @('docker', 'podman')
         if ($env:CONTAINER_ENGINE) { $names += [string]$env:CONTAINER_ENGINE }
         # Application only: the refresher runspace would not see aliases or functions
@@ -2038,7 +2168,7 @@ function Start-Kontop {
         $enginePath = Resolve-EnginePath $engine
     }
     catch {
-        # KONTOP_SORT and CONTAINER_ENGINE are outside text: nothing reaches the console unfiltered
+        # KONTOP_SORT, KONTOP_INFRA and CONTAINER_ENGINE are outside text: nothing reaches the console unfiltered
         [Console]::Error.WriteLine((ConvertTo-PrintableAscii $_.Exception.Message))
         return 1
     }
@@ -2061,6 +2191,7 @@ function Start-Kontop {
         View = $null; Selected = 0; Offset = 0; CurKey = ''
         Sort = $sort; SortRev = $false; Filter = ''; FilterEdit = $false
         ShowAll = $false; Group = $true; Msg = ''; MsgTime = [datetime]::MinValue; NeedView = $true
+        ShowInfra = $showInfra; PsVariant = ''
     }
     $code = 0
     $failure = $null
@@ -2109,7 +2240,8 @@ function Start-Kontop {
             }
             if ($S.Msg -and ($now - $S.MsgTime).TotalSeconds -ge $script:MsgTtlSeconds) { $redraw = $true }
             if ($version -ne $lastVersion -or $S.NeedView) {
-                $S.View = Get-ViewRows @($shared.Snapshot) $S.Filter $S.ShowAll $S.Group $S.Sort $S.SortRev
+                $S.PsVariant = [string]$shared.PsVariant
+                $S.View = Get-ViewRows @($shared.Snapshot) $S.Filter $S.ShowAll $S.Group $S.Sort $S.SortRev $S.ShowInfra
                 $keys = [string[]]@($S.View.Rows | ForEach-Object { [string]$_.Key })
                 $sel = Select-ViewRow $keys $S.CurKey $S.Selected
                 $S.Selected = $sel.Selected
@@ -2141,7 +2273,7 @@ function Start-Kontop {
                     { $_ -in 'startstop', 'restart', 'pause', 'kill', 'remove' } {
                         $rows = @($S.View.Rows)
                         if ($rows.Count -eq 0) { break }
-                        $plan = Get-ActionPlan $cmd $rows[$S.Selected] @($shared.Snapshot)
+                        $plan = Get-ActionPlan $cmd $rows[$S.Selected] @($shared.Snapshot) ([string]$shared.PsVariant)
                         if ($plan.Message) {
                             $S.Msg = $plan.Message
                             $S.MsgTime = [datetime]::Now

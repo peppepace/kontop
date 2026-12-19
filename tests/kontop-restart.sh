@@ -8,8 +8,8 @@ need action_restart fit_confirm status_line
 # the real engine_action and confirm, before the fakes below replace them
 keep_real engine_action confirm
 T=$'\t'
-# snapshot line: name id state health cpu mem memu pids net blk ports image uptime stext project
-row() { printf '%s' "$1${T}$2${T}$3${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}img${T}-${T}$3${T}$4"; }
+# snapshot line: name id state health cpu mem memu pids net blk ports image uptime stext infra pod group
+row() { printf '%s' "$1${T}$2${T}$3${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}img${T}-${T}$3${T}0${T}-${T}stack:$4"; }
 RAW=("$(row blog-app id4 running blog)" "$(row blog-db id5 exited blog)"
      "$(row shop-app id6 exited shop)" "$(row shop-db id7 exited shop)"
      "$(row live-app l1 running live)" "$(row live-cache l2 paused live)" "$(row live-job l3 restarting live)")
@@ -17,7 +17,7 @@ prompt=""; args=""
 confirm() { prompt=$1; return 1; }
 engine_action() { args="$*"; }
 COUNT=${#RAW[@]}
-restart_prompt() { SEL_GROUP=$1; load_selected() { :; }; prompt=""; action_restart; printf '%s' "$prompt"; }
+restart_prompt() { SEL_GROUP=stack:$1; load_selected() { :; }; prompt=""; action_restart; printf '%s' "$prompt"; }
 check one-stopped "Restart stack 'blog' (2 containers, 1 stopped)?" "$(restart_prompt blog)"
 check all-stopped "Restart stack 'shop' (2 containers, 2 stopped)?" "$(restart_prompt shop)"
 check none-stopped "Restart stack 'live' (3 containers)?" "$(restart_prompt live)"
@@ -28,7 +28,7 @@ check other-stopped-states "Restart stack 'odd' (4 containers, 3 stopped)?" "$(r
 FILTER=""; SHOW_ALL=1
 # the engine still gets every container of the project
 confirm() { prompt=$1; return 0; }
-SEL_GROUP=blog; load_selected() { :; }; action_restart
+SEL_GROUP=stack:blog; load_selected() { :; }; action_restart
 check all-restarted "restart stack blog restart id4 id5" "$args"
 # the confirmation line fits the window: the quoted name is shortened first
 export LC_ALL=$UTF8_LOCALE
