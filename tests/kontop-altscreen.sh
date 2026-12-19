@@ -31,7 +31,7 @@ need_pty
 command -v less > /dev/null || skip_suite "no less"
 # last alternate-screen switch emitted between BEGIN and END: h = alternate, l = normal, none
 last_switch() {
-  printf '%s' "$1" | KONTOP_CASE="$2" TERM=xterm-256color in_pty "'$BASH' '$0'" 2>&1 \
+  printf '%s' "$1" | KONTOP_CASE="$2" TERM=xterm-256color in_pty "$(q "$BASH" "$0")" 2>&1 \
     | tr -d '\r\n' | sed -n 's/.*BEGIN\(.*\)END.*/\1/p' | grep -o $'\e\[?1049[hl]' | tail -1 | tr -d $'\e[?1049' || true
 }
 r=$(last_switch q '1 1 action_logs_less'); check L-back-to-alternate h "${r:-none}"

@@ -2,7 +2,6 @@
 # Checks that startup errors carry no control characters from outside (issue
 # #20). The engine and inspect cases need a real terminal (script(1)).
 source "$(dirname "$0")/helpers.sh"
-need_pty
 w=$TMP
 tr -d '\r' < "$here/kontop" > "$w/kontop"
 # no byte outside printable ASCII apart from newline
@@ -17,14 +16,19 @@ CONTAINER_ENGINE=$'nope\e[2J' "$BASH" "$w/kontop" < /dev/null > /dev/null 2> "$w
 check engine-clean clean "$(clean "$w/e2")"
 check engine-text "Error: 'nope[2J' not found in PATH." "$(cat "$w/e2")"
 
-mkdir "$w/bin"
-printf '#!/bin/sh\nprintf "first line\nboom\033[2J\n" >&2\nexit 1\n' > "$w/bin/fakeeng"; chmod +x "$w/bin/fakeeng"
-PATH="$w/bin:$PATH" CONTAINER_ENGINE=fakeeng in_pty "'$BASH' '$w/kontop' 2> '$w/e3'" < /dev/null > /dev/null 2>&1
-check ps-error-clean clean "$(clean "$w/e3")"
-check ps-error-text "Error: 'fakeeng ps' is not responding: boom[2J" "$(tr -d '\r' < "$w/e3")"
-
 KONTOP_SORT=bogus "$BASH" "$w/kontop" < /dev/null > /dev/null 2> "$w/e4"
 check sort-plain "Error: invalid KONTOP_SORT='bogus' (allowed values: name, cpu, mem)." "$(cat "$w/e4")"
+
+if ! have_pty; then
+  echo "SKIP ps-error-*, inspect-*: no script(1) to make a terminal"
+  finish
+fi
+
+mkdir "$w/bin"
+printf '#!/bin/sh\nprintf "first line\nboom\033[2J\n" >&2\nexit 1\n' > "$w/bin/fakeeng"; chmod +x "$w/bin/fakeeng"
+PATH="$w/bin:$PATH" CONTAINER_ENGINE=fakeeng in_pty "$(q "$BASH" "$w/kontop") 2> $(q "$w/e3")" < /dev/null > /dev/null 2>&1
+check ps-error-clean clean "$(clean "$w/e3")"
+check ps-error-text "Error: 'fakeeng ps' is not responding: boom[2J" "$(tr -d '\r' < "$w/e3")"
 
 # inspect without less: the engine output goes through the filter (C1 too)
 cat > "$w/inspect.sh" <<'IN'
@@ -35,7 +39,7 @@ ENGINE=fakeins; HAS_LESS=0; TERM_UTF8=1
 term_save; action_inspect
 term_restore
 IN
-printf x | in_pty "'$BASH' '$w/inspect.sh' '$KONTOP_LIB'" > "$w/ins.out" 2>&1
+printf x | in_pty "$(q "$BASH" "$w/inspect.sh" "$KONTOP_LIB")" > "$w/ins.out" 2>&1
 if LC_ALL=C grep -q $'\302\233' "$w/ins.out"; then check inspect-no-c1 none found; else check inspect-no-c1 ok ok; fi
 if LC_ALL=C grep -q '"A=x' "$w/ins.out"; then check inspect-shown ok ok; else check inspect-shown shown missing; fi
 

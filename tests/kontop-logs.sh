@@ -9,7 +9,9 @@ need log_filter
 TERM_UTF8=1
 # the unbuffered-sed option of this machine (-u, or -l on older macOS), chosen
 # by the same lines as kontop
-eval "$(tr -d '\r' < "$here/kontop" | sed -n '/^if printf .. | sed -u/,/^fi$/p')"
+unbuf=$(tr -d '\r' < "$here/kontop" | sed -n '/^if printf .. | sed -u/,/^fi$/p')
+[[ -n "$unbuf" ]] || { echo "FAIL the sed -u lines of kontop not found"; exit 1; }
+eval "$unbuf"
 w=$TMP
 # only the sed processes started by this test count: other sed processes of the
 # user (another kontop with live logs, for example) are left alone.

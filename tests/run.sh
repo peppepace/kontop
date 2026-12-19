@@ -17,7 +17,7 @@ for suite in "$dir"/kontop-*.sh; do
     echo "ok   $name"
     # checks the suite skipped on this machine, so that they are not missed
     printf '%s\n' "$out" | grep '^SKIP ' | sed 's/^/     /'
-  elif (( code == 77 && !strict )); then echo "SKIP $name: ${out##*: }"
+  elif (( code == 77 && !strict )); then echo "SKIP $name: ${out#SKIP "$name": }"
   else
     echo "FAIL $name (exit $code)"
     printf '%s\n' "$out" | sed 's/^/     /'

@@ -1460,7 +1460,7 @@ Add-Test 'Exit-Tui does nothing when already done' {
 Add-Test 'Version: shown in the help and the same in both scripts' {
     $first = Remove-Escape @(Get-HelpLines 'kontop')[0]
     Assert-True ($first.Contains("kontop $($script:KontopVersion)")) "help title <$first>"
-    Assert-Equal '1.3.2' $script:KontopVersion 'PowerShell version'
+    Assert-True ($script:KontopVersion -match '^[0-9]+\.[0-9]+\.[0-9]+$') "PowerShell version <$($script:KontopVersion)>"
     $bash = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '..\kontop'))
     $m = [regex]::Match($bash, '(?m)^KONTOP_VERSION="([^"]+)"')
     Assert-True $m.Success 'bash version constant'

@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # Checks the bash version handling: --version, unknown options, help title.
 source "$(dirname "$0")/helpers.sh"
+V=$KONTOP_VERSION_UNDER_TEST
+[[ "$V" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "FAIL KONTOP_VERSION not found in kontop: <$V>"; exit 1; }
 errf=$TMP/err
 out=$("$BASH" "$here/kontop" --version 2>"$errf"); code=$?
-check version-stdout-only "kontop 1.3.2" "$out"
+check version-stdout-only "kontop $V" "$out"
 check version-exit 0 "$code"
 case "$(cat "$errf")" in
   "A newer version is available: "*|"This is the latest version."|"Could not check for a newer version."*) check version-check-line ok ok ;;
@@ -12,7 +14,7 @@ esac
 
 # --help and -h: usage on stdout, exit 0, with the launch name
 expected_help() {
-  printf '%s\n' "$1 1.3.2 - interactive container monitor for docker and podman" "" \
+  printf '%s\n' "$1 $V - interactive container monitor for docker and podman" "" \
     "Usage: $1 [--version | --help]" \
     "  --version   print the version and check for a newer release" \
     "  --help, -h  show this help" "" \
@@ -30,6 +32,7 @@ out=$("$BASH" "$pdir/ptop" --help < /dev/null); check help-launch-name "$(expect
 # the check, without network: fetch_url is replaced
 source "$KONTOP_LIB"
 need update_message latest_release_tag
+keep_real fetch_url
 newer='A newer version is available: %s - https://github.com/peppepace/kontop/releases/latest'
 um() { update_message "$1" "$2" "$3"; printf '%s' "$R_MSG"; }
 check msg-newer "$(printf "$newer" 1.2.0)" "$(um 1.1.0 v1.2.0 ok)"
@@ -48,16 +51,16 @@ fetch_url() { return 1; }
 latest_release_tag; check tag-failed " failed" "$R_TAG $R_FETCH"
 fetch_url() { return 2; }
 latest_release_tag; check tag-missing " missing" "$R_TAG $R_FETCH"
-unset -f fetch_url; eval "$(sed -n '/^fetch_url() {/,/^}/p' "$KONTOP_LIB")"
-( PATH=/nonexistent; fetch_url https://example.invalid >/dev/null 2>&1; exit $? ); check no-tool-code 2 "$?"
+unset -f fetch_url
+( PATH=/nonexistent; real_fetch_url https://example.invalid >/dev/null 2>&1; exit $? ); check no-tool-code 2 "$?"
 # the limits passed to the tools: whole request 5 s, 1 MB, no wget retries
 argsf=$TMP/args
 curl() { printf '%s ' "$@" > "$argsf"; }
-fetch_url https://x.invalid; a=$(cat "$argsf")
+real_fetch_url https://x.invalid; a=$(cat "$argsf")
 [[ "$a" == *"--max-time 5 "* && "$a" == *"--max-filesize 1000000 "* ]] && check curl-limits ok ok || check curl-limits "--max-time 5 --max-filesize 1000000" "$a"
 unset -f curl
 wget() { printf '%s ' "$@" > "$argsf"; }
-( PATH=/nonexistent; fetch_url https://x.invalid ); a=$(cat "$argsf")
+( PATH=/nonexistent; real_fetch_url https://x.invalid ); a=$(cat "$argsf")
 [[ "$a" == *"--timeout=5 "* && "$a" == *"--tries=1 "* ]] && check wget-limits ok ok || check wget-limits "--timeout=5 --tries=1" "$a"
 unset -f wget
 err=$("$BASH" "$here/kontop" --bogus 2>&1 >/dev/null); code=$?
@@ -68,5 +71,5 @@ check option-filtered "Error: unknown option '--x]0;X'. Usage: kontop [--version
 err=$("$BASH" "$here/kontop" --version more 2>&1 >/dev/null); code=$?
 check extra-exit 2 "$code"
 title=$(LC_ALL=$UTF8_LOCALE "$BASH" -c 'source "$1"; SELF=kontop; read_seq() { :; }; show_help < /dev/null' _ "$KONTOP_LIB" | plain | grep -m1 'keys')
-check help-title " kontop 1.3.2 — keys" "$title"
+check help-title " kontop $V — keys" "$title"
 finish

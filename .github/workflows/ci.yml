@@ -38,6 +38,8 @@ jobs:
             os: macos-latest
             bash: /bin/bash
     runs-on: ${{ matrix.os }}
+    # a suite waiting for input on a terminal must not hold a runner for hours
+    timeout-minutes: 10
     env:
       # kontop and the terminal suites call tput, which needs a terminal type
       TERM: xterm-256color
@@ -52,6 +54,7 @@ jobs:
   powershell:
     name: PowerShell lint and tests (Windows)
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: PSScriptAnalyzer

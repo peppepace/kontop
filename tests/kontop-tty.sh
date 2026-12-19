@@ -4,11 +4,14 @@
 source "$(dirname "$0")/helpers.sh"
 if [[ "${KONTOP_TTY_INNER:-}" != 1 ]]; then
   need_pty
-  KONTOP_TTY_INNER=1 in_pty "'$BASH' '$0'" < /dev/null > "$TMP/log" 2>&1
+  KONTOP_TTY_INNER=1 in_pty "$(q "$BASH" "$0")" < /dev/null > "$TMP/log" 2>&1
   code=$?
   tr -d '\r' < "$TMP/log"
-  # the inner run printed the checks and the summary
-  FINISHED=1; exit $code
+  # the inner run printed the checks and the summary. The summary is required
+  # too: the exit status of script(1) may not be the inner one everywhere.
+  FINISHED=1
+  tr -d '\r' < "$TMP/log" | grep -qE '^[0-9]+ passed, 0 failed$' || exit 1
+  exit $code
 fi
 tput() { :; }
 source "$KONTOP_LIB"

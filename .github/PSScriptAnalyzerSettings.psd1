@@ -1,9 +1,9 @@
 # PSScriptAnalyzer settings for kontop.ps1, used by the CI:
 #   Invoke-ScriptAnalyzer -Path kontop.ps1 -Settings .github/PSScriptAnalyzerSettings.psd1
-# Any warning or error fails the CI. The rules below are style rules that do not
-# fit an interactive console tool.
+# Any warning, error or syntax error (ParseError) fails the CI. The rules below
+# are style rules that do not fit an interactive console tool.
 @{
-    Severity     = @('Error', 'Warning')
+    Severity     = @('Error', 'Warning', 'ParseError')
     ExcludeRules = @(
         # The empty catch blocks are deliberate: they wrap console settings that
         # are saved and put back, a process that may have ended already, and

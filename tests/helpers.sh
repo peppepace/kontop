@@ -29,6 +29,14 @@ need() {
     declare -F "$f" > /dev/null || { echo "FAIL $f is missing: kontop not loaded?"; exit 1; }
   done
 }
+# keep_real FN...: keeps FN as real_FN, before the suite replaces FN with a fake
+keep_real() {
+  local f
+  for f in "$@"; do need "$f"; eval "real_$(declare -f "$f")"; done
+}
+
+# The version in kontop, for the checks that print it.
+KONTOP_VERSION_UNDER_TEST=$(tr -d '\r' < "$here/kontop" | sed -n 's/^KONTOP_VERSION="\(.*\)"$/\1/p')
 
 check() {
   if [[ "$2" == "$3" ]]; then echo "PASS $1"; passes=$((passes + 1))
@@ -70,18 +78,22 @@ utf8_locale() {
 }
 UTF8_LOCALE=$(utf8_locale)
 
-# need_pty: the suite needs a real terminal, made with script(1), whose options
-# differ between Linux (util-linux) and macOS/BSD. Skips the suite without it.
-need_pty() {
+# have_pty: true if script(1) can make a real terminal here. Its options differ
+# between Linux (util-linux) and macOS/BSD: PTY_STYLE says which.
+have_pty() {
   if script -qec true /dev/null > /dev/null 2>&1; then PTY_STYLE=linux
   else
     case "$(uname -s)" in
       Darwin|*BSD) PTY_STYLE=bsd ;;
-      *) skip_suite "no script(1) to make a terminal" ;;
+      *) return 1 ;;
     esac
   fi
 }
+# need_pty: the whole suite needs a real terminal; skipped without one.
+need_pty() { have_pty || skip_suite "no script(1) to make a terminal"; }
 # in_pty CMD: runs the shell command CMD on a new terminal; stdin goes to it.
+# Quote the words of CMD with q: in_pty "$(q "$BASH" "$0")".
+q() { printf '%q ' "$@"; }
 in_pty() {
   if [[ "$PTY_STYLE" == linux ]]; then script -qec "$1" /dev/null
   else script -q /dev/null "$BASH" -c "$1"; fi

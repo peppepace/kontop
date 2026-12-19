@@ -232,13 +232,20 @@ The environment variables, the keys, the columns, the groups, `--version` and
 
 ## Tests
 
-The tests need nothing to install and no container engine: they use fake
-engines.
+The tests need nothing to install. They use fake engines, so no container
+engine is needed. Two things are used when available:
+
+- the version suite asks GitHub for the latest release (any answer passes);
+- a few PowerShell tests also run against docker when it works, and print
+  SKIP otherwise.
+
+How to run them:
 
 - **bash:** `bash tests/run.sh` runs every suite with the bash that runs it. On
-  macOS run `/bin/bash tests/run.sh` to test bash 3.2. The suites that need a
-  real terminal use `script`. They are skipped where it is missing (Git Bash
-  on Windows).
+  macOS run `/bin/bash tests/run.sh` to test bash 3.2. The parts that need a
+  real terminal use `script` (and `less` for the alternate-screen suite); they
+  are skipped where these are missing (Git Bash on Windows), and listed as
+  SKIP.
 - **PowerShell:** `powershell -NoProfile -ExecutionPolicy Bypass -File
   tests/kontop.Tests.ps1`, or the same with `pwsh`. Add `-Filter <text>` to run
   only the tests whose name contains the text.

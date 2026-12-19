@@ -4,10 +4,9 @@
 source "$(dirname "$0")/helpers.sh"
 tput() { :; }
 source "$KONTOP_LIB"
-need engine_action confirm action_restart
-# the real engine_action, before the fake below replaces it
-eval "real_$(declare -f engine_action)"
-eval "real_$(declare -f confirm)"
+need action_restart fit_confirm status_line
+# the real engine_action and confirm, before the fakes below replace them
+keep_real engine_action confirm
 T=$'\t'
 # snapshot line: name id state health cpu mem memu pids net blk ports image uptime stext project
 row() { printf '%s' "$1${T}$2${T}$3${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}-${T}img${T}-${T}$3${T}$4"; }
@@ -32,7 +31,6 @@ confirm() { prompt=$1; return 0; }
 SEL_GROUP=blog; load_selected() { :; }; action_restart
 check all-restarted "restart stack blog restart id4 id5" "$args"
 # the confirmation line fits the window: the quoted name is shortened first
-declare -F fit_confirm >/dev/null || { echo "FAIL fit_confirm is missing"; exit 1; }
 export LC_ALL=$UTF8_LOCALE
 TERM_UTF8=1; ELL="…"
 fc() { fit_confirm "$1" "$2"; printf '%s' "$R_FIT"; }
@@ -52,7 +50,6 @@ check ascii-ellipsis " Restart stack 'customer-onboarding-integ...' (6 container
 check ascii-short-name-kept " Kill 'xyz'? " "$(fc "Kill 'xyz'?" 14)"
 
 # every line on the last row takes at most cols - 1 columns: it never wraps
-declare -F status_line >/dev/null || { echo "FAIL status_line is missing"; exit 1; }
 COLS=20; SIZE_STALE=1
 tput() { case $1 in lines) echo 5 ;; cols) echo "$COLS" ;; esac; }
 check status-fits "${ESC}[5;1HX abc ${RESET}${CLR_EOL}" "$(status_line X " abc ")"
@@ -79,7 +76,6 @@ check ell-utf8 "…" "$(ell_for "$UTF8_LOCALE")"
 check ell-ascii "..." "$(ell_for C)"
 
 # a resize while the confirmation waits: the monitor is drawn again, then the prompt
-declare -F real_confirm >/dev/null || { echo "FAIL real confirm not saved"; exit 1; }
 out_file=$TMP/out
 # fake read: times out until wait number KEY_AT, then gives KEY (EOF if KEY is empty);
 # at wait number RESIZE_AT the window becomes 50x20 and WINCH sets RESIZED.

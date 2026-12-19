@@ -1,11 +1,9 @@
 #!/usr/bin/env bash
 # Checks the bash memory helpers of kontop against the same values as the PowerShell tests.
 source "$(dirname "$0")/helpers.sh"
-for f in mem_bytes fmt_bytes fmt_memu detect_engine_info; do
-  src=$(sed -n "/^${f}() {/,/^}/p" "$here/kontop")
-  [[ -z "$src" ]] && { echo "FAIL missing function $f"; exit 1; }
-  eval "$src"
-done
+tput() { :; }
+source "$KONTOP_LIB"
+need mem_bytes fmt_bytes fmt_memu detect_engine_info
 b() { mem_bytes "$1"; printf '%s' "$R_BYTES"; }
 h() { fmt_bytes "$1"; printf '%s' "$R_HUMAN"; }
 u() { fmt_memu "$1"; printf '%s' "$R_MEMU"; }
