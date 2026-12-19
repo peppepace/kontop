@@ -18,7 +18,7 @@ expected_help() {
     "Usage: $1 [--version | --help]" \
     "  --version   print the version and check for a newer release" \
     "  --help, -h  show this help" "" \
-    "Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem" \
+    "Environment: CONTAINER_ENGINE=docker|podman  KONTOP_SORT=name|cpu|mem  KONTOP_INFRA=show|hide" \
     "Inside $1 press ? to see the keys."
 }
 out=$("$BASH" "$here/kontop" --help < /dev/null); code=$?
