@@ -9,7 +9,7 @@
 # a BOM as ANSI, so non-ASCII symbols are built from code points below.
 
 # Same version as the bash script (checked by .github/check-version.sh in CI).
-$script:KontopVersion = '1.3.2'
+$script:KontopVersion = '1.3.3'
 
 $script:Sym = @{
     Up       = [string][char]0x25B2
