@@ -304,4 +304,17 @@ h=$(show_help < /dev/null 2> /dev/null | plain)
 has help-infra-key "   I               show / hide the infra containers of podman pods" "$h"
 has help-infra-env "KONTOP_INFRA=show|hide" "$h"
 
+
+# the footer shows "I Infra" after "t Groups", only with podman
+FILTER_EDIT=0
+foot() { PS_VARIANT=$1; footer "$2"; printf '%s' "$R_FOOT" | plain; }
+has footer-infra-podman "t Groups  I Infra  a Stopped" "$(foot podman 200)"
+for v in docker base ""; do
+  f=$(foot "$v" 200)
+  [[ "$f" != *"I Infra"* ]] && check "footer-no-infra-${v:-none}" ok ok || check "footer-no-infra-${v:-none}" absent "$f"
+  has "footer-keeps-inspect-${v:-none}" "i Inspect" "$f"
+done
+check footer-120-unchanged "$(foot docker 120)" "$(foot podman 120)"
+PS_VARIANT=podman
+
 finish

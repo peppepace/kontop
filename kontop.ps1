@@ -829,9 +829,10 @@ $script:MinCols = 5
 $script:MsgTtlSeconds = 5
 
 # Footer entries in priority order: key, label. Narrow terminals show only the first ones that fit.
+# I is shown only with podman: the other engines have no infra containers.
 $script:FootItems = @('?', 'Help', 'q', 'Quit', '/', 'Filter', 'l', 'Log', 's', 'Shell', 'S', 'Start/Stop',
     'r', 'Restart', 'x', 'Kill', 'd', 'Del', 'p', 'Pause', 'i', 'Inspect', 'L', 'LogView',
-    't', 'Groups', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
+    't', 'Groups', 'I', 'Infra', 'a', 'Stopped', 'c', 'CPU', 'm', 'MEM', 'n', 'Name')
 
 # htop-style bar: LABEL[||||||||          12.3%], or LABEL[||||   2.3G/15.6G 12.3%] with a detail.
 function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$Detail = '') {
@@ -858,7 +859,7 @@ function Format-Meter([string]$Label, [double]$Percent, [int]$Width, [string]$De
 
 # At most $Width - 1 columns wide (the last column stays free). While the filter is typed it
 # shows the input field.
-function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
+function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter, [string]$PsVariant = '') {
     $sb = New-Object System.Text.StringBuilder
     if ($FilterEdit) {
         $need = [Math]::Max(1, $Width - 39)
@@ -872,6 +873,7 @@ function Format-Footer([int]$Width, [bool]$FilterEdit, [string]$Filter) {
     for ($i = 0; $i -lt $script:FootItems.Count; $i += 2) {
         $k = $script:FootItems[$i]
         $l = $script:FootItems[$i + 1]
+        if ($k -ceq 'I' -and $PsVariant -ne 'podman') { continue }
         $need = $k.Length + $l.Length + 3
         if ($used + $need -gt $Width - 1) { break }
         [void]$sb.Append($script:Bold).Append($script:FgWhite).Append($k).Append($script:Reset)
@@ -1099,7 +1101,7 @@ function New-Frame([hashtable]$S, [int]$Width, [int]$Height, [datetime]$Now = [d
         else { $lines.Add((Add-ClearToEnd $sb.ToString() $vis $Width)) }
     }
 
-    $footer = Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter)
+    $footer = Format-Footer $cols ([bool]$S.FilterEdit) ([string]$S.Filter) ([string]$S.PsVariant)
     $lines.Add((Add-ClearToEnd $footer $script:ColourRegex.Replace($footer, '').Length $Width))
     return $lines.ToArray()
 }

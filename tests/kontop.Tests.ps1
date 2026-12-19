@@ -1065,6 +1065,15 @@ Add-Test 'Format-Footer lists keys, and shows the filter field while editing' {
     Assert-Equal 39 (Remove-Escape (Format-Footer 40 $true ('x' * 60))).Length 'filter footer at 40 leaves the last column free'
 }
 
+Add-Test 'Format-Footer shows I Infra after t Groups, only with podman (#45)' {
+    Assert-True (Remove-Escape (Format-Footer 200 $false '' 'podman')).Contains('t Groups  I Infra  a Stopped') 'podman'
+    foreach ($v in @('docker', 'base', '')) {
+        Assert-False (Remove-Escape (Format-Footer 200 $false '' $v)).Contains('I Infra') "variant '$v'"
+        Assert-True (Remove-Escape (Format-Footer 200 $false '' $v)).Contains('i Inspect') "variant '$v' keeps i Inspect"
+    }
+    Assert-Equal (Format-Footer 120 $false '' 'docker') (Format-Footer 120 $false '' 'podman') 'unchanged at 120 columns'
+}
+
 Add-Test 'Get-FrameDiff returns only the changed lines' {
     Assert-Equal '' (Get-FrameDiff @('a', 'b') @('a', 'b')) 'identical'
     $d = Get-FrameDiff @('aaa', 'bbb', 'ccc') @('aaa', 'XXX', 'ccc')

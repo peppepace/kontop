@@ -244,9 +244,10 @@ declare -i C_NAME=0 C_PORTS=6 C_IMAGE=9
 declare -i MIN_COLS=5 NAME_MIN=12 NAME_MAX=40 PORTS_MIN=5 PORTS_MAX=36 IMAGE_MIN=5 IMAGE_MAX=28
 
 # Footer entries, in priority order: (key label)... On narrow terminals only
-# the first ones that fit on the line are shown.
+# the first ones that fit on the line are shown. I is shown only with podman:
+# the other engines have no infra containers.
 declare -a FOOT_ITEMS=('?' Help q Quit / Filter l Log s Shell S Start/Stop r Restart
-                       x Kill d Del p Pause i Inspect L LogLess t Groups a Stopped c CPU m MEM n Name)
+                       x Kill d Del p Pause i Inspect L LogLess t Groups I Infra a Stopped c CPU m MEM n Name)
 
 # ---------------- UTILITIES ----------------
 # "12,34%" -> "12.34"; any non-numeric value (e.g. "-") -> "0".
@@ -1063,6 +1064,7 @@ footer() {
   fi
   for (( i=0; i<${#FOOT_ITEMS[@]}; i+=2 )); do
     k=${FOOT_ITEMS[i]}; l=${FOOT_ITEMS[i+1]}
+    [[ "$k" == I && "$PS_VARIANT" != podman ]] && continue
     need=$(( ${#k} + ${#l} + 3 ))
     (( used + need > cols - 1 )) && break
     R_FOOT+="${BOLD}${FG_WHITE}${k}${RESET}${BG_CYAN}${FG_BLACK} ${l} ${RESET} "
